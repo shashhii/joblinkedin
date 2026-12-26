@@ -36,6 +36,17 @@ BROWSER_ARGS = [
 ]
 
 
+def _find_chromium_executable() -> str | None:
+    import os
+    env_bin = os.environ.get("CHROMIUM_PATH", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
 def main() -> int:
     if not r2_sync.configured():
         print("R2 not configured. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, "
@@ -44,13 +55,18 @@ def main() -> int:
 
     from patchright.sync_api import sync_playwright
 
+    launch_kwargs = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": True,
+        "no_viewport": True,
+        "args": BROWSER_ARGS,
+    }
+    exe = _find_chromium_executable()
+    if exe:
+        launch_kwargs["executable_path"] = exe
+
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=True,
-            no_viewport=True,
-            args=BROWSER_ARGS,
-        )
+        context = playwright.chromium.launch_persistent_context(**launch_kwargs)
         page = context.pages[0] if context.pages else context.new_page()
         try:
             page.goto("https://www.linkedin.com/feed/",

@@ -1,81 +1,90 @@
-# 📱 Running the 24/7 Automation on Your Android Phone (Termux Guide)
+# Running the 24/7 Job Automation on Your Android Phone
 
-This guide walks you through setting up and running the continuous job application engine on your Android phone using **Termux**.
-
----
-
-## 🛠️ Step 1: Install Termux on Your Phone
-
-1. **Download Termux**:
-   * Download the latest APK from **F-Droid** or GitHub releases (⚠️ **Do NOT** use the Google Play Store version as it is deprecated):
-   * [Download Termux on F-Droid](https://f-droid.org/en/packages/com.termux/)
-2. Open Termux on your phone.
+Your Android phone has a **residential mobile/Wi-Fi IP**, which LinkedIn trusts far more than cloud/datacenter IPs. You have **two ways** to run 24/7 from your phone:
 
 ---
 
-## 🚀 Step 2: One-Command Setup
+## Option 1 (Recommended): 100% On Your Phone (Termux + Debian Chromium)
 
-Copy and paste this single command into Termux to install all dependencies and clone the project:
+Runs completely on your phone — **no PC or cloud server required**. Uses Termux + a lightweight `proot-distro` Debian container so native ARM64 Chromium runs smoothly with Patchright.
+
+### Step 1: Install Termux (from F-Droid, NOT Play Store)
+1. Install **Termux** from [F-Droid](https://f-droid.org/en/packages/com.termux/).
+2. *(Optional for auto-start after phone reboot)* Install **Termux:Boot** from F-Droid and open it once.
+
+### Step 2: One-Command Setup
+Open Termux and paste:
 
 ```bash
-pkg update -y && pkg install -y git && git clone https://github.com/shashhii/joblinkedin.git ~/joblinkedin && cd ~/joblinkedin && chmod +x termux_setup.sh run_termux.sh && ./termux_setup.sh
+pkg update -y && pkg install -y git && \
+git clone https://github.com/shashhii/joblinkedin.git ~/joblinkedin && \
+cd ~/joblinkedin && chmod +x termux_setup.sh run_termux.sh && \
+./termux_setup.sh
 ```
 
----
+*(Takes ~5–10 min the first time while Debian + Chromium install. Needs ~1.5 GB free storage and Wi-Fi.)*
 
-## 🔑 Step 3: Cloud Session Sync (R2 & AI Setup)
-
-The automation automatically pulls your active LinkedIn session cookies and application records directly from your Cloudflare R2 cloud storage.
-
-Make sure your environment files are present in `tools/`:
-
-```bash
-cd ~/joblinkedin/tools
-```
-
-If you need to configure your R2 or AI keys:
-```bash
-# Create or edit .r2.env
-nano .r2.env
-# (Save with Ctrl+O, Enter, then exit with Ctrl+X)
-
-# Create or edit .ai.env
-nano .ai.env
-```
-
----
-
-## 🏃 Step 4: Start the 24/7 Automation Engine
-
-Run the continuous self-healing engine:
+### Step 3: Add Your Keys & LinkedIn Session (One Time)
+Run the interactive setup wizard:
 
 ```bash
 cd ~/joblinkedin
-./run_termux.sh
+./run_termux.sh --setup-keys
 ```
 
+You can configure:
+- **Cloudflare R2** (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`) — automatically pulls your live LinkedIn session & applied-job history so you don't have to log in on the phone!
+- **Gemini AI key** (`GEMINI_API_KEY`) — answers custom screening questions & generates health summaries.
+- *(Alternative without R2)* Copy your `tools/.session/cookies.json` from PC to your phone and pass `--cookies /path/to/cookies.json`.
+
+### Step 4: Verify Everything Is Ready
+```bash
+./run_termux.sh --doctor
+```
+Confirm packages, Chromium, resume generator, R2/AI, and LinkedIn cookies (`li_at`) all show `[OK]`.
+
+### Step 5: Start 24/7 in the Background
+```bash
+./run_termux.sh --bg
+```
+
+Useful everyday commands:
+```bash
+./run_termux.sh --status      # Live applied count, today's count, recent log
+./run_termux.sh --logs        # Watch live logs (Ctrl+C to stop viewing)
+./run_termux.sh --platforms         # Scan Internshala/Cutshort/Instahyre + tailored fresher PDFs
+./run_termux.sh --apply-others      # Run auto-apply on logged-in platforms (after --login)
+./run_termux.sh --login internshala # One-time login (internshala | naukri | cutshort | instahyre | hirist)
+./run_termux.sh --stop              # Stop the background engine
+./run_termux.sh --target 500  # Override application target
+```
+
+### Step 6: Keep Android From Killing Termux
+1. **Settings → Apps → Termux → Battery → Unrestricted** (disable Battery Optimization / Sleeping Apps).
+2. Keep the persistent *"Termux wake lock acquired"* notification active.
+3. Keep the phone on Wi-Fi and charger when running overnight.
+4. *(If your manufacturer aggressively kills background apps, e.g. Xiaomi/Realme/OnePlus/Samsung)* Lock Termux in the Recents switcher and turn off "Pause app activity if unused".
+
+### Automatic Updates & Self-Healing
+- The background `git_updater` thread checks GitHub every **5 minutes**, pulls clean fast-forward updates, installs changed packages, and reloads the marathon automatically.
+- Crashes, stale locks, and lingering Chromium processes are cleaned up and restarted automatically.
+- If LinkedIn redirects to the authwall (`SESSION EXPIRED`), refresh your session on PC with `python tools/seed_session.py` — the phone pulls the fresh session from R2 automatically.
+
 ---
 
-## 🔋 Step 5: Keep It Running 24/7 (Battery & Wake-Lock)
+## Option 2: Low-Battery Phone Setup (Cloud Render + Tailscale Exit Node)
 
-To ensure Android does not kill the process when your screen is off:
-
-1. **Termux Wake-Lock**:
-   * The script automatically acquires `termux-wake-lock`.
-   * You will see a persistent notification from Termux in your notification shade: *"Termux wake lock acquired"*.
-2. **Disable Android Battery Optimization**:
-   * Go to your phone's **Settings -> Apps -> Termux -> Battery**.
-   * Select **"Unrestricted"** (or disable *Battery Optimization* / *App Sleep*).
-3. **Keep Phone on Wi-Fi / Charging**:
-   * Keep your phone connected to your home Wi-Fi and plugged in or charged for uninterrupted 24/7 applications.
+If you want your phone to use almost **zero RAM/battery**:
+1. Deploy this repo to **Render** using [DEPLOY.md](DEPLOY.md) (plus the Cloudflare Worker keep-alive in `worker/`).
+2. Install **Tailscale** on your Android phone and enable **Use as Exit Node**.
+3. Set `TAILSCALE_AUTH_KEY`, `TAILSCALE_EXIT_NODE=<phone-tailscale-ip>`, and `PROXY_URL=socks5://127.0.0.1:1053` in Render's environment variables.
+4. Render runs headless Chromium 24/7 while exiting through your phone's residential IP.
 
 ---
 
-## 🔄 Self-Healing & Remote Updates from GitHub
-
-* **Hotfixes from GitHub**: If you edit or push code to your GitHub repo, the background `git_updater` daemon in Termux will automatically detect the new commit, run `git pull`, install any new dependencies, and apply the update seamlessly without stopping the loop.
-* **Health Status**: You can view real-time health stats at any time:
-  ```bash
-  cat ~/joblinkedin/tools/.marathon_status.txt
-  cat ~/joblinkedin/tools/.applied_jobs.txt | wc -l
-  ```
+## Safety Limits Built In
+- **Daily cap:** `DAILY_CAP` defaults to **60/day** (override via env var, e.g. `DAILY_CAP=40 ./run_termux.sh --bg`) to reduce LinkedIn account restriction risk.
+- **Role filtering:** Automatically skips senior/lead/staff/manager/architect/`SDE-2`/`SDE-3`/`3+ years` and non-dev roles using both keyword filters and `tools/llm_filter.py`.
+- **Modal-scoped applying:** Only interacts with inputs/dropdowns inside the Easy Apply dialog (never touches LinkedIn's footer language selector).
+- **Accurate tracking:** Only counts jobs as applied when LinkedIn confirms submission.
+- **Storage hygiene:** Tailored PDFs in `tools/.ai_resumes/` are pruned to the latest 40 files.

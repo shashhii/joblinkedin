@@ -24,6 +24,15 @@ tools/.apply_debug/
 tools/.linkedin_debug/
 tools/.ai_log.txt
 tools/.ai_resumes/
+tools/.multi_platform_resumes/
+tools/.multi_platform_queue.json
+tools/MULTI_PLATFORM_QUEUE.md
+tools/.multi_platform_applied.txt
+tools/.multi_platform_log.txt
+tools/.engine.log
+tools/.engine.pid
+tools/.engine_health.json
+tools/.git_update.log
 tools/.linkedin_login_status.txt
 tools/.server_log.txt
 

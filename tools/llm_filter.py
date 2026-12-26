@@ -13,13 +13,31 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 PROJECT_ROOT = HERE.parent
 CV_PATH = PROJECT_ROOT / "career-ops" / "cv.md"
 
 # Minimum score required to proceed with an application (0-100)
 MIN_MATCH_SCORE = 60
 
-# Load Candidate Master CV
+# Regex disqualifiers for senior / multi-year / non-target roles
+DISQUALIFY_TITLE_PATTERNS = [
+    r"\b(senior|sr\.?|staff|principal|architect|director|vp|vice president|head of|avp)\b",
+    r"\b(manager|lead|leader|team lead|tech lead|engineering lead|scrum master)\b",
+    r"\b(ic4|ic5|ic6|pmts|smts|dmts)\b",
+    r"\b(sde|software engineer|software developer|developer|engineer)\s*[-–/]?\s*(2|3|4|ii|iii|iv)\b",
+    r"\b([3-9]|1\d)\s*\+?\s*(?:[-–to]+\s*\d+\s*)?(?:years?|yrs?)\b",
+    r"\b(human resources|hr\b|recruiter|talent acquisition|sales executive|accountant)\b",
+    r"\b(copywriter|video editor|social media|marketing|content writer|graphic design)\b",
+    r"\b(customer support|telecaller|bpo|data entry|nursing|medical doctor|legal counsel)\b",
+    r"\b(civil engineer|mechanical engineer|electrical engineer|hardware engineer)\b",
+    r"\b(marketo|salesforce admin|sap abap|oracle erp|sharepoint)\b",
+]
+_DISQUALIFY_RE = [re.compile(p, re.IGNORECASE) for p in DISQUALIFY_TITLE_PATTERNS]
+
+
 def get_master_cv() -> str:
     """Read the master CV markdown file."""
     if CV_PATH.exists():
@@ -32,43 +50,48 @@ Experience: Android App Dev using Gen AI (MindMatrixEd), Web Dev Intern (TechnoH
 Projects: COD Object Detection, MERN Ecommerce App, AI Live Currency Converter.
 """
 
-def fast_heuristic_score(title: str, company: str, description: str = "") -> dict:
+
+def is_title_disqualified(title: str) -> str | None:
+    """Return the matching disqualifier reason if title is senior/non-target."""
+    for pat in _DISQUALIFY_RE:
+        m = pat.search(title or "")
+        if m:
+            return m.group(0)
+    return None
+
+
+def fast_heuristic_score(title: str, company: str = "", description: str = "") -> dict:
     """Fast deterministic relevance evaluation when LLM is unavailable or for pre-filtering."""
-    t_lower = title.lower()
+    t_lower = (title or "").lower()
     d_lower = (description or "").lower()
-    full_text = f"{t_lower} {company.lower()} {d_lower}"
+    full_text = f"{t_lower} {(company or '').lower()} {d_lower}"
 
-    # Hard disqualifiers (senior, non-tech, executive)
-    disqualifiers = [
-        "principal", "director", "architect", "head of", "vp ", "vice president",
-        "staff engineer", "lead developer", "10+ years", "8+ years", "7+ years",
-        "human resources", "recruiter", "talent acquisition", "sales executive",
-        "accountant", "nursing", "medical doctor", "legal counsel", "civil engineer"
-    ]
-    for d in disqualifiers:
-        if d in t_lower:
-            return {
-                "score": 20,
-                "verdict": "SKIP",
-                "matching_skills": [],
-                "reasoning": f"Role contains senior/non-tech keyword: '{d}'"
-            }
+    bad = is_title_disqualified(title)
+    if bad:
+        return {
+            "score": 20,
+            "verdict": "SKIP",
+            "matching_skills": [],
+            "reasoning": f"Disqualified by senior/non-tech title match: '{bad}'",
+        }
 
-    # Technical skill keywords
+    # Technical skill keywords aligned with candidate CV
     skills = [
         "python", "java", "c++", "javascript", "typescript", "react", "react.js",
-        "node", "node.js", "next.js", "flutter", "android", "sql", "postgresql",
-        "mongodb", "aws", "gcp", "azure", "docker", "ai", "ml", "machine learning",
-        "deep learning", "nlp", "llm", "genai", "generative ai", "fastapi", "django",
-        "spring", "spring boot", "html", "css", "tailwind", "git", "rest api"
+        "node", "node.js", "next.js", "flutter", "android", "kotlin", "dart",
+        "sql", "mysql", "postgresql", "mongodb", "aws", "gcp", "azure", "docker",
+        "ai", "ml", "machine learning", "deep learning", "nlp", "llm", "genai",
+        "generative ai", "fastapi", "django", "flask", "spring", "spring boot",
+        "html", "css", "tailwind", "git", "rest api", "full stack", "fullstack",
+        "backend", "frontend", "mobile", "data analyst", "data engineer",
     ]
     matched = [s for s in skills if s in full_text]
 
     # Role level scoring
     score = 50
-    if any(k in t_lower for k in ("intern", "trainee", "entry", "fresher", "junior", "associate", "graduate")):
+    if any(k in t_lower for k in ("intern", "trainee", "entry", "fresher", "junior", "associate", "graduate", "apprentice")):
         score += 25
-    if any(k in t_lower for k in ("software", "developer", "engineer", "data", "ai", "full stack", "backend", "frontend")):
+    if any(k in t_lower for k in ("software", "developer", "engineer", "sde", "data", "ai", "ml", "full stack", "fullstack", "backend", "frontend", "web", "mobile", "android", "flutter", "qa", "devops", "cloud")):
         score += 15
 
     score += min(len(matched) * 3, 20)
@@ -79,13 +102,22 @@ def fast_heuristic_score(title: str, company: str, description: str = "") -> dic
         "score": score,
         "verdict": verdict,
         "matching_skills": matched[:8],
-        "reasoning": f"Matched {len(matched)} core tech skills with relevant role title"
+        "reasoning": f"Matched {len(matched)} core tech skills with relevant role title",
     }
 
 
 def evaluate_job_match(title: str, company: str = "", description: str = "") -> dict:
     """Evaluate job match score using AI LLM with heuristic fallback."""
-    # Try LLM evaluation first
+    # Always fast-reject clearly disqualified titles before spending an LLM call
+    bad = is_title_disqualified(title)
+    if bad:
+        return {
+            "score": 20,
+            "verdict": "SKIP",
+            "matching_skills": [],
+            "reasoning": f"Disqualified by title match: '{bad}'",
+        }
+
     try:
         import ai_assist
         if ai_assist.ai_available():
@@ -111,7 +143,6 @@ Evaluate compatibility. Respond ONLY with valid JSON in this exact structure:
 """
             raw = ai_assist.ask_ai(prompt)
             if raw:
-                # Clean code blocks if present
                 clean = re.sub(r"^```[a-z]*\s*", "", raw.strip(), flags=re.MULTILINE)
                 clean = re.sub(r"```$", "", clean.strip(), flags=re.MULTILINE).strip()
                 data = json.loads(clean)
@@ -120,14 +151,17 @@ Evaluate compatibility. Respond ONLY with valid JSON in this exact structure:
     except Exception:
         pass
 
-    # Deterministic fallback
     return fast_heuristic_score(title, company, description)
 
 
 if __name__ == "__main__":
-    test_title = "Junior Full Stack Python Developer"
-    test_company = "Tech Innovations"
-    test_desc = "Looking for a software engineer proficient in Python, React, and SQL. Freshers and graduates welcome."
-    res = evaluate_job_match(test_title, test_company, test_desc)
-    print("Test Evaluation Result:")
-    print(json.dumps(res, indent=2))
+    samples = [
+        ("Junior Full Stack Python Developer", "Tech Innovations"),
+        ("Software Development Engineer-2 (Java Backend)", "Papaya Global"),
+        ("Software Development Lead", "Virya Electric"),
+        ("Python Developer | 7-10 Years | Immediate", "Headway Tek"),
+        ("AI & ML Engineer - internship", "Kloth"),
+    ]
+    for title, comp in samples:
+        res = fast_heuristic_score(title, comp)
+        print(f"{title} -> {res['verdict']} ({res['score']}): {res['reasoning']}")

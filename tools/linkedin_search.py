@@ -1,11 +1,15 @@
 """Search LinkedIn for fresh Easy Apply jobs and save results to a file.
 
-Uses lightning-fast direct HTTP endpoints with session cookies.
-Works 100% natively across Android Termux, Linux, Windows, macOS, and Cloud.
-Extracts 50-100+ fresh jobs in seconds with 0 browser overhead.
+Uses a fast direct HTTP endpoint first (works natively on Android Termux,
+Linux, Windows, macOS, and Cloud with zero browser overhead), and falls back
+to headless Chromium (Patchright) if HTTP returns 0 jobs.
+
+Also exports ``BROWSER_ARGS`` and ``extract_jobs(page)`` for ``server.py``
+diagnostics (``/probe``).
 """
 from __future__ import annotations
 
+import html
 import json
 import os
 import random
@@ -13,10 +17,40 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote_plus
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 RESULTS_FILE = HERE / ".search_results.txt"
 COOKIE_FILE = HERE / ".session" / "cookies.json"
+PROFILE_DIR = Path.home() / ".linkedin-mcp" / "profile"
+
+# Shared Chromium flags (used by browser fallback and server.py /probe).
+BROWSER_ARGS = [
+    "--start-maximized",
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--js-flags=--max-old-space-size=192",
+    "--disable-features=Translate,OptimizationHints,InterestFeedContentSuggestions,"
+    "PrivacySandboxSettings4,ThirdPartyStoragePartitioning,VizDisplayCompositor,"
+    "PaintHolding,MediaRouter,AudioService",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--mute-audio",
+    "--disable-logging",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--disable-hang-monitor",
+    "--disable-notifications",
+    "--disable-sync",
+]
 
 # (keywords, location) — broad search across India's top tech hubs and remote.
 SEARCHES = [
@@ -39,10 +73,13 @@ SEARCHES = [
     ("cloud engineer", "Bengaluru"),
     ("mobile developer", "Bengaluru"),
     ("flutter developer", "Bengaluru"),
+    ("software engineer intern", "Bengaluru"),
+    ("fresher software developer", "Bengaluru"),
     # Mysore & Karnataka Hubs
     ("software developer", "Mysore"),
     ("software engineer", "Mysore"),
     ("python developer", "Mysore"),
+    ("intern software", "Mysore"),
     # Hyderabad Hub
     ("software engineer", "Hyderabad"),
     ("full stack developer", "Hyderabad"),
@@ -93,7 +130,16 @@ SEARCHES = [
     ("graduate engineer trainee", "India"),
     ("associate software engineer", "India"),
     ("junior developer", "India"),
+    ("fresher python developer", "India"),
+    ("junior software engineer", "India"),
 ]
+
+
+def _clean_text(raw: str) -> str:
+    """Decode HTML entities, collapse whitespace, and strip pipe delimiters."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", raw or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.replace("|", " - ")
 
 
 def load_session_credentials() -> tuple[dict, str]:
@@ -125,21 +171,78 @@ def _save_results(all_jobs: dict[str, dict]) -> None:
         lines = []
         for j in all_jobs.values():
             lines.append(
-                f"{j['id']} | {j['title']} | {j['company']} | {j['location']} | "
-                f"{'EASY' if j['easy'] else 'EXTERNAL'} | {j['url']}"
+                f"{j['id']} | {_clean_text(j['title'])} | {_clean_text(j['company'])} | "
+                f"{_clean_text(j['location'])} | {'EASY' if j['easy'] else 'EXTERNAL'} | {j['url']}"
             )
         RESULTS_FILE.write_text("\n".join(lines), encoding="utf-8")
     except OSError:
         pass
 
 
-def http_search(max_target_jobs: int = 150) -> dict[str, dict]:
-    """Lightning-fast direct HTTP job search engine."""
+def _parse_job_cards(html_text: str, location_fallback: str, title_fallback: str,
+                     requested_easy: bool) -> list[dict]:
+    """Parse job cards from LinkedIn seeMoreJobPostings HTML response."""
+    jobs: list[dict] = []
+    cards = re.findall(r"<li[^>]*>(.*?)</li>", html_text, re.DOTALL)
+    for card in cards:
+        m_id = (
+            re.search(r'data-entity-urn="urn:li:jobPosting:(\d+)"', card)
+            or re.search(r"/jobs/view/(\d+)", card)
+            or re.search(r"jobPosting:(\d+)", card)
+        )
+        if not m_id:
+            continue
+        job_id = m_id.group(1)
+
+        m_title = re.search(
+            r'<h3[^>]*class="[^"]*base-search-card__title[^"]*"[^>]*>(.*?)</h3>',
+            card, re.DOTALL,
+        )
+        title = _clean_text(m_title.group(1)) if m_title else _clean_text(title_fallback)
+
+        m_comp = (
+            re.search(
+                r'<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>\s*<a[^>]*>(.*?)</a>',
+                card, re.DOTALL,
+            )
+            or re.search(
+                r'<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>(.*?)</h4>',
+                card, re.DOTALL,
+            )
+        )
+        company = _clean_text(m_comp.group(1)) if m_comp else ""
+
+        m_loc = re.search(
+            r'<span[^>]*class="[^"]*job-search-card__location[^"]*"[^>]*>(.*?)</span>',
+            card, re.DOTALL,
+        )
+        job_loc = _clean_text(m_loc.group(1)) if m_loc else _clean_text(location_fallback)
+
+        # In guest API responses, f_AL=true filters for Easy Apply server-side
+        # even when the literal "Easy Apply" badge isn't rendered in the card HTML.
+        easy = requested_easy or ("easy apply" in card.lower())
+
+        jobs.append({
+            "id": job_id,
+            "title": title,
+            "company": company,
+            "location": job_loc,
+            "easy": easy,
+            "url": f"https://www.linkedin.com/jobs/view/{job_id}/",
+        })
+    return jobs
+
+
+def http_search(max_target_jobs: int = 160, pages_per_query: int = 2) -> dict[str, dict]:
+    """High-speed direct HTTP job search engine with pagination and backoff."""
     import requests
 
     cookies_dict, csrf_token = load_session_credentials()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
@@ -149,69 +252,236 @@ def http_search(max_target_jobs: int = 150) -> dict[str, dict]:
     all_jobs: dict[str, dict] = {}
     search_list = list(SEARCHES)
     random.shuffle(search_list)
+    rate_limit_hits = 0
 
-    print(f"[search] starting high-speed HTTP search ({len(search_list)} queries)...", flush=True)
+    print(
+        f"[search] starting HTTP search ({len(search_list)} queries, "
+        f"target {max_target_jobs} jobs)...",
+        flush=True,
+    )
 
     for keywords, location in search_list:
         if len(all_jobs) >= max_target_jobs:
             break
 
-        url = (
-            f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
-            f"keywords={keywords.replace(' ', '+')}&location={location.replace(' ', '+')}"
-            f"&f_AL=true&f_TPR=r604800&start=0"
-        )
-        try:
-            r = requests.get(url, headers=headers, cookies=cookies_dict, timeout=12)
-            if r.status_code == 200 and r.text:
-                cards = re.findall(r'<li[^>]*>(.*?)</li>', r.text, re.DOTALL)
-                new_in_query = 0
-                for card in cards:
-                    m_id = (re.search(r'data-entity-urn="urn:li:jobPosting:(\d+)"', card) or
-                            re.search(r'/jobs/view/(\d+)', card) or
-                            re.search(r'jobPosting:(\d+)', card))
-                    if not m_id:
-                        continue
-                    job_id = m_id.group(1)
+        for page_idx in range(pages_per_query):
+            if len(all_jobs) >= max_target_jobs:
+                break
+            start = page_idx * 25
+            url = (
+                "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
+                f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
+                f"&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD&start={start}"
+            )
+            try:
+                # Guest endpoint works best without auth cookies (avoids invalidating li_at),
+                # only send cookies if explicitly requested via SEARCH_USE_COOKIES=1.
+                use_cookies = os.environ.get("SEARCH_USE_COOKIES", "").strip() == "1"
+                r = requests.get(
+                    url,
+                    headers=headers,
+                    cookies=cookies_dict if use_cookies else None,
+                    timeout=15,
+                )
+                if r.status_code == 429:
+                    rate_limit_hits += 1
+                    print(
+                        f"[search] 429 rate-limited on '{keywords}' @ {location} "
+                        f"(hit {rate_limit_hits})",
+                        flush=True,
+                    )
+                    if rate_limit_hits >= 3:
+                        print("[search] stopping HTTP search early due to rate limit", flush=True)
+                        return all_jobs
+                    time.sleep(random.uniform(3.0, 6.0))
+                    continue
 
-                    if job_id not in all_jobs:
-                        m_title = re.search(r'<h3[^>]*class="[^"]*base-search-card__title[^"]*"[^>]*>\s*([^<]+)\s*</h3>', card)
-                        title = m_title.group(1).strip() if m_title else keywords.title()
+                if r.status_code != 200 or not r.text:
+                    break
 
-                        m_comp = (re.search(r'<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>\s*<a[^>]*>\s*([^<]+)\s*</a>', card) or
-                                  re.search(r'<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>\s*([^<]+)\s*</h4>', card))
-                        company = m_comp.group(1).strip() if m_comp else ""
+                rate_limit_hits = 0
+                parsed = _parse_job_cards(
+                    r.text,
+                    location_fallback=location,
+                    title_fallback=keywords.title(),
+                    requested_easy="f_al=true" in url.lower(),
+                )
+                if not parsed:
+                    break
 
-                        m_loc = re.search(r'<span[^>]*class="[^"]*job-search-card__location[^"]*"[^>]*>\s*([^<]+)\s*</span>', card)
-                        job_loc = m_loc.group(1).strip() if m_loc else location
+                new_in_page = 0
+                for job in parsed:
+                    if job["id"] not in all_jobs:
+                        all_jobs[job["id"]] = job
+                        new_in_page += 1
 
-                        easy = "easy apply" in card.lower() or "f_al=true" in url
-
-                        all_jobs[job_id] = {
-                            "id": job_id,
-                            "title": title.replace("\n", " ").strip(),
-                            "company": company.replace("\n", " ").strip(),
-                            "location": job_loc.replace("\n", " ").strip(),
-                            "easy": easy,
-                            "url": f"https://www.linkedin.com/jobs/view/{job_id}/"
-                        }
-                        new_in_query += 1
-
-                if new_in_query > 0:
-                    print(f"[search] '{keywords}' @ {location}: +{new_in_query} jobs (total {len(all_jobs)})", flush=True)
+                if new_in_page > 0:
+                    print(
+                        f"[search] '{keywords}' @ {location} (start={start}): "
+                        f"+{new_in_page} jobs (total {len(all_jobs)})",
+                        flush=True,
+                    )
                     _save_results(all_jobs)
 
-        except Exception as exc:
-            pass
+                if len(parsed) < 10:
+                    break
+            except Exception as exc:
+                print(f"[search] query error '{keywords}' @ {location}: {exc.__class__.__name__}", flush=True)
+                break
 
-        # Micro-pause between HTTP requests
-        time.sleep(0.4)
+            time.sleep(random.uniform(0.5, 1.1))
 
+    return all_jobs
+
+
+def extract_jobs(page) -> list[dict]:
+    """Extract job cards from a live LinkedIn search results page (Playwright)."""
+    try:
+        raw = page.evaluate(
+            """() => {
+                const seen = new Set();
+                const out = [];
+                const links = document.querySelectorAll("a[href*='/jobs/view/']");
+                for (const a of links) {
+                    const href = a.getAttribute('href') || '';
+                    const m = href.match(/\/jobs\/view\/(\d+)/);
+                    if (!m) continue;
+                    const id = m[1];
+                    if (seen.has(id)) continue;
+                    seen.add(id);
+                    const card = a.closest('li, .job-card-container, .base-card, [data-job-id]') || a.parentElement;
+                    const titleEl = card ? card.querySelector('.job-card-list__title--link, .base-search-card__title, h3, strong') : null;
+                    const compEl = card ? card.querySelector('.artdeco-entity-lockup__subtitle, .job-card-container__primary-description, .base-search-card__subtitle, h4') : null;
+                    const locEl = card ? card.querySelector('.job-card-container__metadata-wrapper, .job-search-card__location') : null;
+                    const cardText = (card ? card.innerText : '') || '';
+                    const title = ((titleEl ? titleEl.innerText : a.innerText) || '').trim().split('\\n')[0];
+                    out.push({
+                        id,
+                        title: title.slice(0, 140),
+                        company: (compEl ? compEl.innerText : '').trim().split('\\n')[0].slice(0, 100),
+                        location: (locEl ? locEl.innerText : '').trim().split('\\n')[0].slice(0, 100),
+                        easy: /easy apply/i.test(cardText) || true,
+                        url: `https://www.linkedin.com/jobs/view/${id}/`,
+                    });
+                }
+                return out;
+            }"""
+        )
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _find_chromium_executable() -> str | None:
+    """Locate system Chromium binary (essential on Android Termux proot Debian)."""
+    env_bin = os.environ.get("CHROMIUM_PATH", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _proxy_kwargs() -> dict:
+    url = os.environ.get("PROXY_URL", "").strip()
+    if not url:
+        return {}
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+    else:
+        scheme, rest = "http", url
+    pw: dict = {"server": f"{scheme}://{rest}"}
+    if "@" in rest:
+        auth, _host = rest.split("@", 1)
+        if ":" in auth:
+            user, pwd = auth.split(":", 1)
+            pw["username"] = user
+            pw["password"] = pwd
+    return {"proxy": pw}
+
+
+def browser_search(headed: bool = False, max_queries: int = 8,
+                   max_target_jobs: int = 80) -> dict[str, dict]:
+    """Playwright/Patchright browser search fallback when HTTP yields 0 jobs."""
+    from patchright.sync_api import sync_playwright
+
+    all_jobs: dict[str, dict] = {}
+    search_list = list(SEARCHES)
+    random.shuffle(search_list)
+    search_list = search_list[:max_queries]
+
+    launch_kwargs = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": not headed,
+        "no_viewport": True,
+        "args": BROWSER_ARGS,
+        **_proxy_kwargs(),
+    }
+    exe = _find_chromium_executable()
+    if exe:
+        launch_kwargs["executable_path"] = exe
+
+    print(f"[search] falling back to browser search ({len(search_list)} queries)...", flush=True)
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(**launch_kwargs)
+        try:
+            try:
+                import r2_sync
+                cookies = r2_sync.load_cookies()
+                if cookies:
+                    ctx.add_cookies(cookies)
+            except Exception:
+                pass
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.set_default_timeout(30_000)
+
+            for keywords, location in search_list:
+                if len(all_jobs) >= max_target_jobs:
+                    break
+                url = (
+                    "https://www.linkedin.com/jobs/search/?"
+                    f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
+                    "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD&start=0"
+                )
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=35_000)
+                    time.sleep(3.5)
+                    for _ in range(3):
+                        try:
+                            page.mouse.wheel(0, 2500)
+                        except Exception:
+                            break
+                        time.sleep(0.8)
+                    extracted = extract_jobs(page)
+                    added = 0
+                    for j in extracted:
+                        if j["id"] not in all_jobs:
+                            j["easy"] = True  # search URL filtered by f_AL=true
+                            all_jobs[j["id"]] = j
+                            added += 1
+                    if added:
+                        print(
+                            f"[search] browser '{keywords}' @ {location}: "
+                            f"+{added} jobs (total {len(all_jobs)})",
+                            flush=True,
+                        )
+                        _save_results(all_jobs)
+                except Exception as exc:
+                    print(
+                        f"[search] browser query error '{keywords}' @ {location}: "
+                        f"{exc.__class__.__name__}",
+                        flush=True,
+                    )
+        finally:
+            ctx.close()
     return all_jobs
 
 
 def main() -> int:
     fresh = "--fresh" in sys.argv
+    headed = "--headed" in sys.argv
+    force_browser = "--browser" in sys.argv
     if fresh:
         try:
             if RESULTS_FILE.exists():
@@ -220,22 +490,27 @@ def main() -> int:
             pass
 
     # 1. High-speed Direct HTTP Search Engine (Primary)
+    if not force_browser:
+        try:
+            jobs = http_search(max_target_jobs=160)
+            if jobs:
+                _save_results(jobs)
+                print(f"[done] {len(jobs)} unique jobs -> {RESULTS_FILE}", flush=True)
+                return 0
+        except Exception as exc:
+            print(f"[search] HTTP search error: {exc}", flush=True)
+
+    # 2. Browser Search Fallback (if HTTP returned 0 jobs or --browser passed)
     try:
-        jobs = http_search(max_target_jobs=120)
+        jobs = browser_search(headed=headed)
         if jobs:
             _save_results(jobs)
-            print(f"[done] {len(jobs)} unique jobs -> {RESULTS_FILE}", flush=True)
+            print(f"[done] {len(jobs)} unique jobs (browser) -> {RESULTS_FILE}", flush=True)
             return 0
     except Exception as exc:
-        print(f"[search] HTTP search error: {exc}", flush=True)
+        print(f"[search] browser fallback error: {exc}", flush=True)
 
-    # 2. Browser Search Fallback (if HTTP failed)
-    try:
-        from patchright.sync_api import sync_playwright
-        # If Playwright is available, browser search logic runs here
-    except Exception:
-        pass
-
+    print("[done] 0 jobs found", flush=True)
     return 0
 
 

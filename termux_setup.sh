@@ -1,39 +1,130 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ==============================================================================
-# One-Command Automated Termux Setup for Career-Ops 24/7 Automation
+# One-Command 24/7 Setup for Android Termux (uses proot-distro Debian + Chromium)
+#
+# Why Debian via proot-distro?
+#   Native Android Termux uses bionic libc, so Playwright/Patchright Chromium
+#   binaries cannot run directly. Running inside a lightweight Debian proot
+#   gives you native ARM64 Chromium + full glibc Python wheels while using
+#   your phone's residential IP directly 24/7.
 # ==============================================================================
 
-set -e
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$DIR"
 
 echo "=================================================="
-echo " Setting up Career-Ops Automation on Termux"
+echo " Setting up JobLinkedIn 24/7 Engine on Android"
 echo "=================================================="
 
-# 1. Update Termux base packages
-echo "[1/4] Updating Termux packages..."
-pkg update -y
+is_termux_host() {
+    [ -d "/data/data/com.termux/files/usr" ] && [ -z "${TERMUX_PROOT:-}" ]
+}
 
-# 2. Install Git, Python, pre-compiled C-libraries, and build tools
-echo "[2/4] Installing Git, Python, and system dependencies..."
-pkg install -y git python python-pip nodejs clang make libffi libxml2 libxslt libjpeg-turbo freetype python-cryptography python-pillow
+install_inside_debian() {
+    echo "[*] Installing system packages + ARM64 Chromium inside Debian..."
+    export DEBIAN_FRONTEND=noninteractive
+    export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
-# 3. Install Python libraries using --break-system-packages (standard for Termux)
-echo "[3/4] Installing Python libraries (ReportLab, Boto3, Requests, Dotenv, Patchright)..."
-pip install --break-system-packages reportlab requests python-dotenv boto3 patchright
+    apt-get update -y
+    apt-get install -y --no-install-recommends \
+        python3 python3-venv python3-pip git curl ca-certificates \
+        chromium fonts-liberation libnss3 libgbm1 libatk1.0-0 \
+        libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
+        libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 \
+        libcairo2 build-essential libffi-dev libssl-dev \
+        libjpeg-dev zlib1g-dev libfreetype6-dev || true
 
-# 4. Make execution scripts executable & initialize cloud sync
-echo "[4/4] Initializing Cloudflare R2 session & AI credentials..."
-chmod +x run_termux.sh termux_setup.sh
-python tools/setup_keys.py
+    # Handle Debian Trixie/Bookworm libasound2 package rename cleanly
+    apt-get install -y --no-install-recommends libasound2t64 2>/dev/null \
+        || apt-get install -y --no-install-recommends libasound2 2>/dev/null \
+        || true
 
-# 5. Acquire Termux wake-lock
-if command -v termux-wake-lock >/dev/null 2>&1; then
-    termux-wake-lock
-    echo "[*] Termux wake-lock enabled (CPU will stay active in background)."
+    VENV="/opt/joblinkedin-venv"
+    if [ ! -x "$VENV/bin/python" ]; then
+        echo "[*] Creating Python virtual environment at $VENV..."
+        python3 -m venv "$VENV"
+    fi
+
+    echo "[*] Installing Python dependencies..."
+    "$VENV/bin/pip" install --upgrade pip
+    "$VENV/bin/pip" install --no-cache-dir \
+        requests python-dotenv reportlab boto3 flask \
+        google-genai openai patchright
+
+    # Verify Chromium path
+    CHROME="$(command -v chromium || command -v chromium-browser || true)"
+    echo "[*] Detected Chromium: ${CHROME:-NOT FOUND}"
+
+    echo "[*] Running setup doctor check..."
+    export TERMUX_PROOT=1
+    export CHROMIUM_PATH="${CHROME:-/usr/bin/chromium}"
+    cd /root/joblinkedin
+    "$VENV/bin/python" tools/termux_engine.py --doctor || true
+}
+
+if [ "${1:-}" = "--inside-debian" ]; then
+    install_inside_debian
+    exit 0
 fi
 
+if is_termux_host; then
+    echo "[1/4] Updating Termux host packages..."
+    pkg update -y
+    pkg install -y git proot-distro curl
+    pkg install -y termux-api 2>/dev/null || true
+
+    echo "[2/4] Ensuring Debian container is installed (proot-distro)..."
+    if ! proot-distro list 2>/dev/null | grep -qiE "debian.*installed"; then
+        proot-distro install debian
+    else
+        echo "[*] Debian already installed."
+    fi
+
+    echo "[3/4] Installing Chromium + Python engine inside Debian..."
+    chmod +x "$DIR/run_termux.sh" "$DIR/termux_setup.sh"
+    proot-distro login debian --shared-tmp --bind "$DIR:/root/joblinkedin" \
+        -- bash /root/joblinkedin/termux_setup.sh --inside-debian
+
+    echo "[4/4] Installing optional Termux:Boot auto-start script..."
+    mkdir -p "$HOME/.termux/boot"
+    cat > "$HOME/.termux/boot/joblinkedin.sh" <<EOF
+#!/data/data/com.termux/files/usr/bin/sh
+termux-wake-lock
+sleep 15
+cd "$DIR" && ./run_termux.sh --bg
+EOF
+    chmod +x "$HOME/.termux/boot/joblinkedin.sh"
+
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+        termux-wake-lock
+        echo "[*] Termux wake-lock enabled (CPU stays active when screen is off)."
+    fi
+else
+    # Standard Linux / WSL / already inside Debian
+    chmod +x "$DIR/run_termux.sh" "$DIR/termux_setup.sh"
+    if [ "$(id -u)" -eq 0 ] && command -v apt-get >/dev/null 2>&1; then
+        install_inside_debian
+    else
+        echo "[*] Non-Termux environment detected — installing into local .venv..."
+        python3 -m venv "$DIR/.venv"
+        "$DIR/.venv/bin/pip" install --upgrade pip
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 "$DIR/.venv/bin/pip" install -r "$DIR/requirements.txt"
+        "$DIR/.venv/bin/python" "$DIR/tools/termux_engine.py" --doctor || true
+    fi
+fi
+
+echo ""
 echo "=================================================="
 echo " Setup Complete!"
-echo " To start the 24/7 automation, run:"
-echo "   ./run_termux.sh"
+echo " Next steps:"
+echo "   1. Configure R2/AI/cookies (once):"
+echo "        ./run_termux.sh --setup-keys"
+echo "   2. Verify everything is green:"
+echo "        ./run_termux.sh --doctor"
+echo "   3. Start 24/7 in background:"
+echo "        ./run_termux.sh --bg"
+echo "   4. Check progress anytime:"
+echo "        ./run_termux.sh --status"
 echo "=================================================="

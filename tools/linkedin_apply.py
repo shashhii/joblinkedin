@@ -79,12 +79,59 @@ def _proxy_kwargs() -> dict:
     return {"proxy": pw}
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 STATUS_FILE = HERE / ".apply_status.txt"
 ANSWER_FILE = HERE / ".apply_answer.txt"
 LOG_FILE = HERE / ".apply_log.txt"
 DEBUG_DIR = HERE / ".apply_debug"
 BATCH_RESULTS_FILE = HERE / ".batch_results.txt"
 PROFILE_DIR = Path.home() / ".linkedin-mcp" / "profile"
+
+
+def _find_chromium_executable() -> str | None:
+    """Locate system Chromium binary (essential on Android Termux proot Debian)."""
+    env_bin = os.environ.get("CHROMIUM_PATH", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _browser_launch_kwargs(headless: bool) -> dict:
+    """Build Patchright launch_persistent_context kwargs (desktop + Termux safe)."""
+    kwargs: dict = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": headless,
+        "args": BROWSER_ARGS,
+        **_proxy_kwargs(),
+    }
+    if headless:
+        kwargs["viewport"] = {"width": 1280, "height": 800}
+    else:
+        kwargs["no_viewport"] = True
+    exe = _find_chromium_executable()
+    if exe:
+        kwargs["executable_path"] = exe
+    return kwargs
+
+
+def _prune_resume_cache(max_files: int = 40) -> None:
+    """Keep tools/.ai_resumes/ bounded so 24/7 phone runs never fill storage."""
+    cache_dir = HERE / ".ai_resumes"
+    if not cache_dir.is_dir():
+        return
+    try:
+        pdfs = sorted(cache_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in pdfs[max_files:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 # Chromium launch flags. The --no-sandbox / --disable-dev-shm-usage /
 # --disable-gpu trio is required for headless Chromium on Render (Linux,
@@ -177,9 +224,18 @@ AUTO_ANSWERS = [
     (("onsite setting", "work in an onsite", "work on-site", "work from office",
       "commuting", "commute", "interview drive", "walk-in", "walkin",
       "onsite interview", "on-site role", "onsite role", "5 days a week in office"), "Yes"),
-    # Current location / city
+    # Current location / address / city / state / country / postal
     (("current location", "where are you located", "current city", "based in",
       "your location", "present location", "living in"), "Bengaluru, Karnataka, India"),
+    (("street", "street address", "mailing address"), "Mysore, Karnataka"),
+    (("postal code", "zip code", "pincode", "pin code"), "570001"),
+    (("province", "state/province", "state *"), "Karnataka"),
+    (("country",), "India"),
+    (("city",), "Mysore"),
+    (("skill set", "key skills", "technical skills", "your skills", "primary skills"),
+     "Python, Java, C++, JavaScript, React.js, Node.js, HTML/CSS, Android, SQL, Git, REST APIs, Machine Learning, Generative AI"),
+    # Current role level dropdowns (e.g. Fresher / Project-Lead / Project-Manager)
+    (("current job title", "current title", "current role", "current position"), "Fresher"),
     # Headline / summary
     (("headline", "profile headline", "professional summary", "brief summary",
       "short bio", "about you"), "Software Engineer | Python, Java, Full Stack Developer | AI Enthusiast"),
@@ -187,8 +243,10 @@ AUTO_ANSWERS = [
     (("compensation of", "hourly rate", "hourly compensation", "usd", "$8", "stipend",
       "salary expectation of"), "Yes"),
     # Commitments / durations
-    (("can you commit", "commit to", "available for 3-month", "available for 6-month",
-      "next 90 days", "full time commitment", "duration of"), "Yes"),
+    (("can you commit", "commit to", "commit to at least", "four hours of da",
+      "available for 3-month", "available for 6-month", "3-month internship",
+      "6-month internship", "next 90 days", "full time commitment", "duration of",
+      "6 days setu", "6 days a week", "six days a week", "urgent position"), "Yes"),
     # Production application experience / deployment
     (("running in production", "in production", "production application", "deployed to production",
       "live production", "production project"), "Yes"),
@@ -197,6 +255,8 @@ AUTO_ANSWERS = [
       "ai projects have you built"), "3"),
     # Multi-language (French/German etc.) experience questions
     (("depuis combien", "combien d’années", "combien d'années", "wie viele jahre"), "1"),
+    # Additional months of experience (fresher: 0 additional months)
+    (("additional months of experience", "total additional months", "months of experience"), "0"),
     # Reason for job change / seeking change
     (("reason for job change", "reasons for your job change", "why are you looking",
       "reason for change", "why do you want to join", "why change", "why leave",
@@ -205,7 +265,7 @@ AUTO_ANSWERS = [
     (("years of work experience", "years of experience", "how many years",
       "experience do you have", "total experience", "overall experience",
       "relevant experience", "experience in years", "experience as",
-      "additional months of experience", "months of experience"), "1"),
+      "minimum 5 years", "2+ years of professional"), "1"),
     # Education questions.
     (("bachelor's degree", "bachelors degree", "bachelor degree",
       "undergraduate degree", "completed the following level of education"), "Yes"),
@@ -247,13 +307,13 @@ AUTO_ANSWERS = [
     (("completed the full application", "completed an application",
       "applied on", "application at", "applied through"), "No"),
     # LinkedIn profile / portfolio / website URLs.
-    (("linkedin profile", "linkedin url", "linkedin link"),
+    (("linkedin profile", "linkedin url", "linkedin link", "linkedin"),
       "https://www.linkedin.com/in/shashhii"),
-    (("portfolio", "personal website", "website url", "website link",
-      "github", "online profile", "profile url", "profile link",
-      "link to your", "url of your", "your website"), "https://shashhii.online"),
+    (("portfolio", "online portfolio", "personal website", "website url", "website link",
+      "github", "online profile", "profile url", "profile link", "figma",
+      "valid url", "link to your", "url of your", "your website"), "https://shashhii.online"),
     # Career / employment breaks: none.
-    (("career break", "career gap", "employment gap"), "No"),
+    (("reason for any career break", "career break", "career gap", "employment gap"), "Not applicable - no career break"),
     # Generic yes/no skill & experience questions (radio groups and text).
     # Keep LAST so the specific rules above get the first match.
     (("do you have experience", "do you have hands-on", "experience with",
@@ -317,14 +377,53 @@ def wait_for_answer(timeout_seconds: int = 600) -> str:
     return ""
 
 
+def get_modal(page):
+    """Return a Playwright Locator scoped strictly to the Easy Apply modal.
+
+    Critical: never query unscoped ``page.locator('select')`` or inputs,
+    because LinkedIn renders a global footer language selector and header
+    search bar on the same page.
+    """
+    return page.locator(
+        ".jobs-easy-apply-modal, div[role='dialog'], dialog"
+    ).first
+
+
 def dialog_text(page, limit: int = 300) -> str:
     try:
         return page.evaluate(
-            "() => { const m = document.querySelector('dialog, .jobs-easy-apply-modal, div[role=\"dialog\"]'); "
+            "() => { const m = document.querySelector('.jobs-easy-apply-modal, div[role=\"dialog\"], dialog'); "
             "return m ? (m.innerText || '') : 'NO-MODAL'; }"
         )[:limit].replace("\n", " | ")
     except Exception:
         return "EVAL-ERROR"
+
+
+def page_confirms_applied(page) -> bool:
+    """True only when LinkedIn explicitly confirms this job was submitted."""
+    try:
+        return bool(page.evaluate(
+            """() => {
+                const body = (document.body ? document.body.innerText : '').toLowerCase();
+                if (body.includes('your application was sent') ||
+                    body.includes('application submitted') ||
+                    body.includes('application has been sent')) {
+                    return true;
+                }
+                const top = document.querySelector(
+                    '.jobs-unified-top-card, .job-details-jobs-unified-top-card__container--two-pane, .jobs-details-top-card, main'
+                );
+                if (!top) return false;
+                const btns = top.querySelectorAll('button, a, span');
+                for (const el of btns) {
+                    const t = (el.innerText || '').trim().toLowerCase();
+                    if (t === 'applied' || t.startsWith('applied ')) return true;
+                }
+                return false;
+            }"""
+        ))
+    except Exception:
+        return False
 
 
 def page_indicator(text: str) -> str:
@@ -335,9 +434,10 @@ def page_indicator(text: str) -> str:
 
 
 def fill_visible_inputs(page) -> None:
-    """Fill every visible empty contact input on the current screen."""
+    """Fill every visible empty contact input INSIDE the Easy Apply modal."""
+    modal = get_modal(page)
     # Phone (tel inputs).
-    tels = page.locator("input[type='tel']")
+    tels = modal.locator("input[type='tel']")
     for i in range(tels.count()):
         loc = tels.nth(i)
         try:
@@ -349,7 +449,7 @@ def fill_visible_inputs(page) -> None:
             log(f"tel[{i}] fill error: {exc.__class__.__name__}")
 
     # Email inputs/selects.
-    emails = page.locator("input[type='email'], input[name*='email' i]")
+    emails = modal.locator("input[type='email'], input[name*='email' i]")
     for i in range(emails.count()):
         loc = emails.nth(i)
         try:
@@ -365,7 +465,7 @@ def fill_visible_inputs(page) -> None:
         ("input[name*='firstName' i], #firstName", CANDIDATE["first_name"]),
         ("input[name*='lastName' i], #lastName", CANDIDATE["last_name"]),
     ]:
-        locs = page.locator(selector)
+        locs = modal.locator(selector)
         for i in range(locs.count()):
             loc = locs.nth(i)
             try:
@@ -432,58 +532,59 @@ def clean_application_settings_resumes(page) -> int:
 
 
 def cleanup_stored_resumes(page) -> None:
-    """Auto-delete older duplicate resumes from LinkedIn's in-modal stored resume list."""
-    try:
-        page.evaluate("""() => {
-            const cards = document.querySelectorAll('.jobs-document-upload__file-container, .ui-attachment, [data-test-document-card], .jobs-resume-picker__resume-list-item');
-            cards.forEach((card) => {
-                const text = (card.innerText || '').toLowerCase();
-                if (text.includes('pragma') || text.includes('trainee') || cards.length > 2) {
-                    const del = card.querySelector('button[aria-label*="Delete"], button[aria-label*="delete"], [data-test-document-delete-button]');
-                    if (del) {
-                        del.click();
-                    } else {
-                        const menu = card.querySelector('button[aria-label*="options"], button[aria-label*="Options"], button[aria-label*="more"], [data-test-document-action-button]');
-                        if (menu) {
-                            menu.click();
-                            setTimeout(() => {
-                                const delOption = document.querySelector('button:has-text("Delete"), div[role="button"]:has-text("Delete"), [data-test-document-delete]');
-                                if (delOption) delOption.click();
-                            }, 200);
-                        }
-                    }
-                }
-            });
-        }""")
-    except Exception:
-        pass
+    """No-op inside modal (safe cleanup runs after batch in settings page)."""
+    return
 
 
 def upload_resume(page, resume_path: Path) -> bool:
-    """Upload the tailored resume. Cleans up old duplicates and uploads the custom PDF."""
-    try:
-        # Clean up older stored duplicates
-        cleanup_stored_resumes(page)
-        time.sleep(0.3)
+    """Upload the tailored resume inside the Easy Apply modal.
 
-        # If a saved resume is pre-selected, switch to the upload flow.
+    Handles both native file-chooser buttons (LinkedIn's newer SDUI modal)
+    and direct ``input[type='file']`` elements.
+    """
+    try:
+        modal = get_modal(page)
+        # First check if a file input is already attached inside the modal.
+        file_input = modal.locator("input[type='file']").first
+        if file_input.count() > 0:
+            file_input.set_input_files(str(resume_path))
+            time.sleep(0.8)
+            log(f"uploaded tailored resume: {resume_path.name}")
+            return True
+
+        # Otherwise click 'Upload resume' and catch the file chooser dialog.
         for btn_text in ["Upload resume", "Upload Resume", "Upload"]:
             try:
-                btn = page.get_by_role("button", name=btn_text).first
+                btn = modal.get_by_role("button", name=btn_text).first
                 if btn.is_visible(timeout=800):
-                    btn.click()
-                    log(f"clicked '{btn_text}' button")
-                    time.sleep(0.5)
+                    try:
+                        with page.expect_file_chooser(timeout=4000) as fc_info:
+                            btn.click()
+                        fc_info.value.set_files(str(resume_path))
+                        time.sleep(0.8)
+                        log(f"uploaded tailored resume via chooser: {resume_path.name}")
+                        return True
+                    except Exception:
+                        # Fall back to checking if clicking revealed a file input.
+                        time.sleep(0.5)
+                        file_input = modal.locator("input[type='file']").first
+                        if file_input.count() > 0:
+                            file_input.set_input_files(str(resume_path))
+                            time.sleep(0.8)
+                            log(f"uploaded tailored resume: {resume_path.name}")
+                            return True
                     break
             except Exception:
                 continue
-        file_input = page.locator("input[type='file']").first
-        if file_input.count() == 0:
-            return False
-        file_input.set_input_files(str(resume_path))
-        time.sleep(0.8)
-        log(f"uploaded tailored resume: {resume_path.name}")
-        return True
+
+        # Final fallback: check page-wide file input (some portals mount it in body).
+        page_file = page.locator("input[type='file']").first
+        if page_file.count() > 0:
+            page_file.set_input_files(str(resume_path))
+            time.sleep(0.8)
+            log(f"uploaded tailored resume (body input): {resume_path.name}")
+            return True
+        return False
     except Exception as exc:
         log(f"resume upload error: {exc.__class__.__name__}")
         return False
@@ -498,9 +599,10 @@ def resolve_question(question_text: str):
 
 
 def handle_screen_questions(page) -> bool:
-    """Answer screening questions on this screen. Returns False if stuck."""
+    """Answer screening questions strictly inside the Easy Apply modal."""
+    modal = get_modal(page)
     # Text/number/textarea inputs that are empty + visible.
-    inputs = page.locator("input[type='text'], input[type='number'], textarea")
+    inputs = modal.locator("input[type='text'], input[type='number'], textarea")
     for i in range(inputs.count()):
         inp = inputs.nth(i)
         try:
@@ -595,8 +697,10 @@ def handle_screen_questions(page) -> bool:
     try:
         radio_groups = page.evaluate(
             """() => {
+              const modal = document.querySelector('.jobs-easy-apply-modal, div[role="dialog"], dialog');
+              if (!modal) return [];
               const results = [];
-              document.querySelectorAll('fieldset[role="radiogroup"], fieldset, div.jobs-easy-apply-form-element, div.fb-dash-form-element').forEach((fs, fi) => {
+              modal.querySelectorAll('fieldset[role="radiogroup"], fieldset, div.jobs-easy-apply-form-element, div.fb-dash-form-element').forEach((fs, fi) => {
                 const radios = fs.querySelectorAll('[role="radio"], input[type="radio"], label[for], [data-test-text-selectable-option]');
                 if (radios.length < 2) return;
                 let q = '';
@@ -649,8 +753,13 @@ def handle_screen_questions(page) -> bool:
 
     for group in radio_groups:
         q_text = group.get("question", "")
-        auto = resolve_question(q_text)
         option_labels = [o.get("label", "").strip() for o in group.get("options", [])]
+        # Skip LinkedIn's resume-picker card list (labeled 'PDF' with *.pdf options).
+        if q_text.strip().upper() in ("PDF", "DOC", "DOCX", "RESUME") or any(
+            ".pdf" in l.lower() or ".docx" in l.lower() for l in option_labels
+        ):
+            continue
+        auto = resolve_question(q_text)
         if auto is None and q_text.strip() and ai_assist is not None:
             try:
                 ai_answer = ai_assist.answer_question(q_text, option_labels)
@@ -684,40 +793,52 @@ def handle_screen_questions(page) -> bool:
         if target is None:
             continue
 
-        # Click the radio button or its label directly via JS & Playwright
+        # Click the radio button or its label safely inside the modal (no string interpolation)
         try:
             target_id = target.get("id", "")
-            target_label = target.get("label", "")
-            page.evaluate(f"""() => {{
-                let clicked = false;
-                if ('{target_id}') {{
-                    const el = document.getElementById('{target_id}');
-                    if (el) {{
-                        el.click();
-                        if (el.checked !== undefined) el.checked = true;
-                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        clicked = true;
-                    }}
-                    const lbl = document.querySelector('label[for="{target_id}"]');
-                    if (lbl) {{ lbl.click(); clicked = true; }}
-                }}
-                if (!clicked) {{
-                    const matches = Array.from(document.querySelectorAll('label, [role="radio"], input[type="radio"], [data-test-text-selectable-option]'))
-                        .filter(el => (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase().includes('{auto.lower()}'));
-                    if (matches.length > 0) {{
-                        matches[0].click();
-                        if (matches[0].checked !== undefined) matches[0].checked = true;
-                        matches[0].dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    }}
-                }}
-            }}""")
+            page.evaluate(
+                """(args) => {
+                    const modal = document.querySelector('.jobs-easy-apply-modal, div[role="dialog"], dialog') || document;
+                    let clicked = false;
+                    if (args.targetId) {
+                        const el = document.getElementById(args.targetId);
+                        if (el && modal.contains(el)) {
+                            el.click();
+                            if (el.checked !== undefined) el.checked = true;
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            clicked = true;
+                        }
+                        const lbl = modal.querySelector('label[for="' + CSS.escape(args.targetId) + '"]');
+                        if (lbl) { lbl.click(); clicked = true; }
+                    }
+                    if (!clicked && args.autoVal) {
+                        const needle = args.autoVal.toLowerCase();
+                        const candidates = Array.from(modal.querySelectorAll(
+                            'label, [role="radio"], input[type="radio"], [data-test-text-selectable-option]'
+                        ));
+                        const match = candidates.find(el => {
+                            const txt = (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase();
+                            return txt === needle || txt.startsWith(needle);
+                        }) || candidates.find(el => {
+                            const txt = (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase();
+                            return txt.includes(needle);
+                        });
+                        if (match) {
+                            match.click();
+                            if (match.checked !== undefined) match.checked = true;
+                            match.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                    }
+                }""",
+                {"targetId": target_id, "autoVal": str(auto)},
+            )
             log(f"auto-answered radio: {q_text.strip()[:60]!r} -> {auto}")
         except Exception as exc:
             log(f"radio click error: {exc}")
 
-    # Dropdown selects for yes/no style questions.
-    selects = page.locator("select")
+    # Dropdown selects strictly INSIDE the Easy Apply modal (never touch page language switcher!).
+    selects = modal.locator("select")
     for i in range(selects.count()):
         sel = selects.nth(i)
         try:
@@ -727,9 +848,32 @@ def handle_screen_questions(page) -> bool:
                 "el => { let n = el.closest('.jobs-easy-apply-form-element, fieldset, div'); "
                 "return n ? (n.innerText || '') : ''; }"
             )
-            # Skip the phone country-code select (contains country names).
-            if "(+91)" in label_text or "country code" in label_text.lower():
+            # Skip the phone country-code select or global language selector.
+            sel_id = (sel.get_attribute("id") or "").lower()
+            sel_name = (sel.get_attribute("name") or "").lower()
+            if (
+                "(+91)" in label_text
+                or "country code" in label_text.lower()
+                or "language" in sel_id
+                or "language" in sel_name
+                or "global-footer" in sel_id
+                or "العربية" in label_text
+            ):
                 continue
+            # Skip selects that already hold a valid non-placeholder selection (e.g. email).
+            try:
+                current_val = (sel.input_value() or "").strip()
+                selected_txt = sel.evaluate(
+                    "el => { const o = el.options[el.selectedIndex]; return o ? (o.text || '').trim() : ''; }"
+                )
+                if (
+                    current_val
+                    and selected_txt
+                    and not selected_txt.lower().startswith(("select", "choose", "--", "pick"))
+                ):
+                    continue
+            except Exception:
+                pass
             auto = resolve_question(label_text)
             options = sel.locator("option")
             opt_list = []
@@ -934,14 +1078,14 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
         snap(page, f"10-screen-{step}")
 
         if "NO-MODAL" in text:
-            # Modal gone: either submitted/closed or between screens.
-            time.sleep(0.6)
+            # Modal gone: only count as DONE if LinkedIn explicitly confirms submission!
+            time.sleep(0.8)
             text2 = dialog_text(page, limit=300)
             if "NO-MODAL" in text2:
-                if "applied" in page.content().lower()[:20000]:
+                if page_confirms_applied(page):
                     final_status = "DONE:submitted"
                 else:
-                    final_status = "DONE:modal-closed"
+                    final_status = "FAILED:modal-closed-before-submit"
                 status(final_status)
                 snap(page, "20-modal-gone")
                 break
@@ -956,8 +1100,9 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
             final_status = LAST_STATUS or "FAILED:unanswered-question"
             break
 
-        # Review screen?
-        submit_btn = page.get_by_role("button", name="Submit application").first
+        # Review screen? (scope inside modal!)
+        modal = get_modal(page)
+        submit_btn = modal.get_by_role("button", name="Submit application").first
         try:
             if submit_btn.is_visible(timeout=1000):
                 if do_submit:
@@ -975,11 +1120,11 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
         except Exception:
             pass
 
-        # Advance.
+        # Advance (scope inside modal!).
         clicked = False
         for name in ["Next", "Continue", "Review"]:
             try:
-                btn = page.get_by_role("button", name=name).first
+                btn = modal.get_by_role("button", name=name).first
                 if btn.is_visible(timeout=1000):
                     btn.click()
                     log(f"clicked '{name}'")
@@ -1072,13 +1217,10 @@ def main() -> int:
             pass
 
         results: list[str] = []
+        _prune_resume_cache()
         with sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
-                headless=headless,
-                no_viewport=True,
-                args=BROWSER_ARGS,
-                **_proxy_kwargs(),
+                **_browser_launch_kwargs(headless)
             )
             _inject_session(context)
             page = context.pages[0] if context.pages else context.new_page()
@@ -1169,11 +1311,7 @@ def main() -> int:
     status("STARTING")
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=headless,
-            no_viewport=True,
-            args=BROWSER_ARGS,
-            **_proxy_kwargs(),
+            **_browser_launch_kwargs(headless)
         )
         _inject_session(context)
         page = context.pages[0] if context.pages else context.new_page()

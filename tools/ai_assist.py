@@ -67,18 +67,29 @@ REQUEST_TIMEOUT = 45  # seconds; keep short so the pipeline never stalls
 # Candidate profile used to ground the AI's answers (must stay consistent
 # with the resume data and the rule-based AUTO_ANSWERS).
 CANDIDATE_PROFILE = """
-Candidate: Shashikumar S (Shashi Kumar)
+Candidate: Shashikumar S (Shashi Kumar) — FRESHER / ENTRY-LEVEL ONLY
 - B.E. Computer Science & Engineering, Maharaja Institute of Technology, Mysore
-  (Dec 2022 - May 2026), CGPA 7.9/10. Final-year student / fresher.
+  (Dec 2022 - May 2026), CGPA 7.83/10. Fresher (2026 batch).
 - Location: Mysore, Karnataka, India. Open to relocation and remote work.
-- Email: shashikumar69440@gmail.com | Phone: +91 8431250682
+- Email: shashikumar69440@gmail.com | Phone: +91 84312 50682
 - LinkedIn: linkedin.com/in/shashhii | Portfolio: https://shashhii.online
   | GitHub: github.com/shashhii | LeetCode: leetcode.com/u/shashi_0804
 - Internships: App Development Intern @ MindMatrixEd (Android + Generative AI,
-  Jan-Jun 2026); Web Development Intern @ TechnoHacks Solutions (HTML/CSS/JS,
-  React.js, Node.js, REST APIs, Aug-Oct 2025).
-- Skills: Python, C++, Java, JavaScript, React.js, Node.js, HTML/CSS, Android,
-  SQL, Git, REST APIs, Machine Learning fundamentals, Generative AI.
+  Jan 2026 - Present); App Development Intern @ TechnoHacks Solutions Pvt. Ltd.
+  (Flutter, Android Studio, Dart, Jul - Aug 2025).
+- Projects: Camouflaged Object Detection (COD - Python, SINet V2, PyTorch,
+  TensorFlow, CUDA, Aug 2025 - Present); MERN Ecommerce App (MongoDB,
+  Express.js, React.js, Node.js, JWT, 2024); Live Currency Converter Android APK.
+- Verified Skills ONLY (NEVER invent skills outside this list):
+  Languages: Java, Python, C/C++, Dart, JavaScript, SQL, HTML/CSS, Kotlin, TypeScript
+  Frameworks: React.js, Node.js, Flutter, Flask, FastAPI, Next.js, Tailwind CSS, Bootstrap
+  Dev Tools: Git, Android Studio, VS Code, Docker, Firebase, AWS, Google Cloud Platform, Anaconda
+  Libraries: TensorFlow, PyTorch, OpenCV, Pandas, NumPy, Matplotlib, Scikit-learn
+  Databases: MySQL, MongoDB, PostgreSQL, Firebase Firestore
+- Certifications: Oracle Cloud Gen AI Professional, Oracle AI Foundations Associate,
+  Microsoft Azure AI-900, IBM AI Fundamentals, Docker Foundations, DeepLearning.AI
+  ChatGPT Prompt Engineering, TCS GenAI Data Analytics Simulation, AWS Gen AI,
+  HackerRank Software Engineer Certificate.
 - Work authorization: authorized to work in India, does NOT need visa
   sponsorship. Immediate joiner (0 days notice). Willing to relocate,
   work on-site, and work in shifts.
@@ -251,14 +262,14 @@ def answer_question(question: str, options: list[str] | None = None,
 
 
 def monitor_workflow(status_text: str, log_tail: str,
-                     results_tail: str = "") -> str | None:
+                     results_tail: str = "", target: int = 1000) -> str | None:
     """Analyze pipeline health and return a short summary + recommendations."""
     if not ai_available():
         return None
     prompt = "\n".join([
         "You are monitoring an autonomous LinkedIn job-application pipeline.",
-        "It searches for fresh Easy Apply jobs hourly, filters entry-level dev",
-        "roles, and applies headlessly. Target: 100 submissions.",
+        "It searches for fresh Easy Apply jobs periodically, filters entry-level dev",
+        f"roles, and applies headlessly. Target: {target} submissions.",
         "",
         f"Current status file:\n{status_text.strip()[:600]}",
         "",

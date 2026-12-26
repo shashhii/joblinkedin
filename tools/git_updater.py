@@ -68,15 +68,11 @@ def check_and_apply_updates(auto_install_deps: bool = True) -> bool:
     # Check which files changed before pulling
     rc, diff_files = run_cmd(["git", "diff", "--name-only", "HEAD", "@{u}"])
 
-    # Pull latest commits with self-healing reset on conflict
+    # Pull latest commits cleanly (do not destroy uncommitted local edits).
     rc, pull_out = run_cmd(["git", "pull", "--ff-only"])
     if rc != 0:
-        log(f"Fast-forward merge conflict, self-healing working tree...")
-        run_cmd(["git", "reset", "--hard", "@{u}"])
-        rc, pull_out = run_cmd(["git", "pull", "--no-rebase"])
-        if rc != 0:
-            log(f"Git pull error: {pull_out}")
-            return False
+        log(f"Fast-forward pull skipped (local changes or diverged branch): {pull_out[:200]}")
+        return False
 
     log(f"Successfully pulled latest code: {pull_out}")
 
@@ -85,6 +81,11 @@ def check_and_apply_updates(auto_install_deps: bool = True) -> bool:
         if "requirements.txt" in diff_files:
             log("requirements.txt changed; updating pip packages...")
             rc, pip_out = run_cmd([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
+            if rc != 0 and "externally-managed-environment" in pip_out:
+                rc, pip_out = run_cmd([
+                    sys.executable, "-m", "pip", "install",
+                    "--break-system-packages", "-r", "requirements.txt",
+                ])
             log(f"pip install: {'success' if rc == 0 else pip_out[:200]}")
 
         if "package.json" in diff_files:

@@ -58,6 +58,35 @@ except Exception:
     r2_sync = None
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+# Load local .env files if launched directly (no-op if already set in env).
+def _load_env_file(name: str) -> None:
+    p = HERE / name
+    if not p.exists():
+        return
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except OSError:
+        pass
+
+_load_env_file(".r2.env")
+_load_env_file(".ai.env")
+
+# Optional LLM job filter (fast heuristic + Gemini fallback).
+try:
+    import llm_filter
+except Exception:
+    llm_filter = None
+
 RESULTS_FILE = HERE / ".search_results.txt"
 APPLIED_FILE = HERE / ".applied_jobs.txt"
 TRIED_FILE = HERE / ".tried_jobs.txt"
@@ -69,19 +98,22 @@ APPLY_SCRIPT = HERE / "linkedin_apply.py"
 BATCH_URLS_FILE = HERE / ".batch_urls.txt"
 BATCH_RESULTS_FILE = HERE / ".batch_results.txt"
 LOCK_FILE = HERE / ".marathon.lock"
-# Default resume. The bundled copy (tools/resume/) ships with the repo so it
-# exists on Render; the career-ops path is the local-machine fallback.
+# Default resume. Prefer official Shashhii.pdf bundled in tools/resume/.
+_SHASHHII_RESUME = HERE / "resume" / "Shashhii.pdf"
 _BUNDLED_RESUME = HERE / "resume" / "cv-pragma-edge-trainee.pdf"
 _CAREEROPS_RESUME = HERE.parent / "career-ops" / "output" / "cv-pragma-edge-trainee.pdf"
-DEFAULT_RESUME = _BUNDLED_RESUME if _BUNDLED_RESUME.exists() else _CAREEROPS_RESUME
+DEFAULT_RESUME = (
+    _SHASHHII_RESUME if _SHASHHII_RESUME.exists()
+    else (_BUNDLED_RESUME if _BUNDLED_RESUME.exists() else _CAREEROPS_RESUME)
+)
 
 TARGET_DEFAULT = int(os.environ.get("TARGET", "1000"))
 REFRESH_SECONDS = 1800          # delete + re-extract the job list every 30 mins
-EXHAUSTED_COOLDOWN = 15         # pool empty -> immediately refresh with new keywords
+EXHAUSTED_COOLDOWN = 120        # pool empty -> wait 2 min before refreshing
 BATCH_SIZE = 10                 # 10 jobs per batch for faster throughput
-INTER_BATCH_PAUSE = 10          # 10s pause between batches
-# High speed continuous applications: daily cap raised to 200
-DAILY_CAP = int(os.environ.get("DAILY_CAP", "200"))
+INTER_BATCH_PAUSE = 15          # 15s pause (+jitter) between batches
+# Safe default daily cap for sustainable 24/7 running (override via DAILY_CAP env).
+DAILY_CAP = int(os.environ.get("DAILY_CAP", "60"))
 DAILY_COUNT_FILE = HERE / ".daily_count.txt"
 # When LinkedIn bounces us to the authwall, wait this long for a fresh
 # session to be restored from R2 before retrying.
@@ -102,7 +134,9 @@ RELEVANT_KEYWORDS = [
     "python developer", "python/django", "java developer", "java full stack",
     "java software", "backend developer", "back end developer", "backend engineer",
     "front end developer", "frontend developer", "front-end developer",
-    "react developer", "react.js", "node.js", "nodejs",
+    "front end engineer", "frontend engineer", "front-end engineer",
+    "react developer", "react js", "reactjs", "react.js", "node.js", "nodejs",
+    "java - fullstack", "fullstack developer", "full-stack developer",
     "android developer", "mobile developer", "mobile application",
     "flutter developer", "ios developer",
     "ai engineer", "ai software", "ai/ml", "ai-ml", "machine learning",
@@ -121,8 +155,11 @@ EXCLUDE_KEYWORDS = [
     "human resources", "hr intern", "recruiter", "talent",
     "trainer", "labeling", "quality analyst", "performance analyst",
     "hr data", "marketo", "defi quant", "sounding rockets", "ham radio",
-    "sr. associate", "senior", "lead ", "staff ", "principal", "manager",
-    "director", "architect", "4+yrs", "5+ years", "3+ years", "4+ years",
+    "sr. associate", "sr.", "senior", "lead ", " lead", "staff ", "principal",
+    "manager", "director", "architect", "sde-2", "sde 2", "sde ii",
+    "sde-3", "sde 3", "sde iii", "engineer-2", "engineer 2", "engineer ii",
+    "engineer iii", "4+yrs", "5+ years", "3+ years", "4+ years", "7-10 years",
+    "5-8 years", "4-6 years", "3-5 years",
     "content writer", "graphic design", "ui/ux design", "business analyst",
     "sales", "operations", "customer support", "bali",
 ]
@@ -312,6 +349,8 @@ def results_age_seconds() -> float:
 def is_relevant(title: str) -> bool:
     t = title.lower()
     if any(k in t for k in EXCLUDE_KEYWORDS):
+        return False
+    if llm_filter is not None and llm_filter.is_title_disqualified(title):
         return False
     return any(k in t for k in RELEVANT_KEYWORDS)
 
@@ -528,7 +567,7 @@ def run_batch(job_urls: list[str], resume: Path, headed: bool) -> dict[str, str]
     return results
 
 
-def ai_monitor_report() -> None:
+def ai_monitor_report(target: int = 1000) -> None:
     """Ask the AI to analyze the pipeline health and log its report."""
     if ai_assist is None or not ai_assist.ai_available():
         return
@@ -538,7 +577,7 @@ def ai_monitor_report() -> None:
         results_tail = ""
         if RESULTS_LOG.exists():
             results_tail = RESULTS_LOG.read_text(encoding="utf-8")[-2000:]
-        report = ai_assist.monitor_workflow(status_text, log_tail, results_tail)
+        report = ai_assist.monitor_workflow(status_text, log_tail, results_tail, target=target)
         if report:
             log("AI MONITOR REPORT:\n" + report)
     except Exception as exc:
@@ -601,10 +640,11 @@ def main() -> int:
                     continue
                 # List exists but every job is applied/tried: brief cooldown,
                 # then early refresh with a brand-new job list.
+                cd_label = (f"{EXHAUSTED_COOLDOWN // 60} min"
+                            if EXHAUSTED_COOLDOWN >= 60 else f"{EXHAUSTED_COOLDOWN}s")
                 write_status(len(applied), target,
-                             "pool exhausted; early refresh after 15 min cooldown")
-                log(f"pool exhausted; cooling down {EXHAUSTED_COOLDOWN // 60} min "
-                    "before early refresh")
+                             f"pool exhausted; early refresh after {cd_label} cooldown")
+                log(f"pool exhausted; cooling down {cd_label} before early refresh")
                 time.sleep(EXHAUSTED_COOLDOWN)
                 if count_applied() >= target:
                     continue
@@ -660,7 +700,7 @@ def main() -> int:
                 bump_daily(submitted_now)
             # Persist the session to R2 so the next Render boot can resume.
             r2_upload()
-            ai_monitor_report()
+            ai_monitor_report(target)
             if total >= target:
                 log(f"TARGET REACHED: {total}/{target} applications submitted")
                 break

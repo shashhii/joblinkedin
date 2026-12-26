@@ -1,10 +1,17 @@
-"""24/7 Continuous Watchdog & Self-Healing Engine (Termux & Desktop).
+"""24/7 Continuous Watchdog & Self-Healing Engine (Termux, Linux & Desktop).
 
 Wraps the application marathon in a resilient supervisor loop:
   1. Manages wake-locks on Android/Termux (`termux-wake-lock`).
-  2. Monitors health, memory, and internet connectivity.
-  3. Periodically pulls remote hotfixes from GitHub via git_updater.
-  4. Auto-recovers and restarts on app crashes, OOMs, or disconnects.
+  2. Runs `git_updater` in a background daemon thread so remote hotfixes
+     are pulled even while the marathon runs continuously.
+  3. Cleans up stale locks and orphaned Chromium processes on crash/restart.
+  4. Handles SIGTERM/SIGINT cleanly so phones/containers shut down safely.
+  5. Provides `--doctor` (verify setup) and `--status` (live progress).
+
+Usage:
+    python tools/termux_engine.py [--target 1000]
+    python tools/termux_engine.py --doctor
+    python tools/termux_engine.py --status
 """
 from __future__ import annotations
 
@@ -14,13 +21,26 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 PROJECT_ROOT = HERE.parent
 HEALTH_FILE = HERE / ".engine_health.json"
 ENGINE_LOG = HERE / ".engine.log"
+STATUS_FILE = HERE / ".marathon_status.txt"
+APPLIED_FILE = HERE / ".applied_jobs.txt"
+DAILY_FILE = HERE / ".daily_count.txt"
+MARATHON_LOG = HERE / ".marathon_log.txt"
+COOKIES_FILE = HERE / ".session" / "cookies.json"
+
+_shutdown_event = threading.Event()
+_active_proc: subprocess.Popen | None = None
+
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [engine] {msg}"
@@ -33,15 +53,19 @@ def log(msg: str) -> None:
 
 
 def is_termux() -> bool:
-    """Detect if running inside Android Termux environment."""
-    return "com.termux" in os.environ.get("PREFIX", "") or "termux" in os.environ.get("HOME", "")
+    """Detect if running inside Android Termux (native or proot container)."""
+    return (
+        "com.termux" in os.environ.get("PREFIX", "")
+        or "termux" in os.environ.get("HOME", "")
+        or os.environ.get("TERMUX_PROOT", "") == "1"
+    )
 
 
 def acquire_termux_wake_lock() -> None:
     """Keep CPU awake on Android Termux to prevent OS sleep."""
-    if is_termux() and shutil.which("termux-wake-lock"):
+    if shutil.which("termux-wake-lock"):
         try:
-            subprocess.run(["termux-wake-lock"], check=False)
+            subprocess.run(["termux-wake-lock"], check=False, timeout=10)
             log("Acquired Termux wake-lock (CPU sleep disabled)")
         except Exception as exc:
             log(f"Wake-lock error: {exc}")
@@ -49,9 +73,9 @@ def acquire_termux_wake_lock() -> None:
 
 def release_termux_wake_lock() -> None:
     """Release wake-lock on exit."""
-    if is_termux() and shutil.which("termux-wake-unlock"):
+    if shutil.which("termux-wake-unlock"):
         try:
-            subprocess.run(["termux-wake-unlock"], check=False)
+            subprocess.run(["termux-wake-unlock"], check=False, timeout=10)
         except Exception:
             pass
 
@@ -59,30 +83,38 @@ def release_termux_wake_lock() -> None:
 def cleanup_lingering_browsers() -> None:
     """Kill orphaned headless browser instances to free memory."""
     try:
-        kill_script = HERE / "_kill_browsers.py"
-        if kill_script.exists():
-            subprocess.run([sys.executable, str(kill_script)], timeout=30, capture_output=True)
+        if os.name == "nt":
+            kill_script = HERE / "_kill_browsers.py"
+            if kill_script.exists():
+                subprocess.run(
+                    [sys.executable, str(kill_script)],
+                    timeout=30, capture_output=True,
+                )
+        else:
+            for pattern in ("chrome.*linkedin-mcp", "chromium.*linkedin-mcp"):
+                subprocess.run(["pkill", "-f", pattern], capture_output=True, timeout=10)
     except Exception:
         pass
 
 
+def count_applied() -> int:
+    if not APPLIED_FILE.exists():
+        return 0
+    try:
+        return len([x for x in APPLIED_FILE.read_text(encoding="utf-8").splitlines() if x.strip()])
+    except OSError:
+        return 0
+
+
 def write_health(restarts: int, status: str, last_exit_code: int = 0) -> None:
     """Write heartbeat status for external monitoring."""
-    applied_count = 0
-    applied_file = HERE / ".applied_jobs.txt"
-    if applied_file.exists():
-        try:
-            applied_count = len([x for x in applied_file.read_text(encoding="utf-8").splitlines() if x.strip()])
-        except Exception:
-            pass
-
     health = {
         "status": status,
         "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
         "restarts": restarts,
         "last_exit_code": last_exit_code,
-        "applied_count": applied_count,
-        "environment": "termux" if is_termux() else "desktop",
+        "applied_count": count_applied(),
+        "environment": "termux" if is_termux() else sys.platform,
         "python": sys.version.split()[0],
     }
     try:
@@ -91,85 +123,282 @@ def write_health(restarts: int, status: str, last_exit_code: int = 0) -> None:
         pass
 
 
-def check_git_hotfixes() -> bool:
-    """Check and pull hotfixes from GitHub."""
+def _start_git_updater_thread(poll_interval: int = 300) -> None:
+    """Poll GitHub for hotfixes in the background without blocking marathon."""
+    if os.environ.get("DISABLE_GIT_UPDATER", "").strip() == "1":
+        return
+
+    def _worker() -> None:
+        try:
+            import git_updater
+        except Exception as exc:
+            log(f"git_updater unavailable: {exc}")
+            return
+        while not _shutdown_event.is_set():
+            try:
+                if git_updater.check_and_apply_updates():
+                    log("Remote hotfix pulled from GitHub; restarting marathon on next cycle")
+                    if _active_proc and _active_proc.poll() is None:
+                        _active_proc.terminate()
+            except Exception as exc:
+                log(f"git_updater check error: {exc}")
+            _shutdown_event.wait(poll_interval)
+
+    t = threading.Thread(target=_worker, name="git-updater", daemon=True)
+    t.start()
+
+
+def _handle_signal(signum, _frame) -> None:
+    log(f"Received signal {signum}; shutting down gracefully...")
+    _shutdown_event.set()
+    if _active_proc and _active_proc.poll() is None:
+        try:
+            _active_proc.terminate()
+            _active_proc.wait(timeout=15)
+        except Exception:
+            try:
+                _active_proc.kill()
+            except Exception:
+                pass
+
+
+def find_chromium() -> str | None:
+    env_bin = os.environ.get("CHROMIUM_PATH", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if Path(cand).is_file():
+            return cand
+    return shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+
+
+def run_doctor() -> int:
+    """Verify every dependency and credential needed for 24/7 operation."""
+    import run_local
+    run_local.load_env_file(".r2.env")
+    run_local.load_env_file(".ai.env")
+
+    print("=== Career-Ops / LinkedIn Marathon Setup Check ===")
+    print(f"Python:   {sys.version.split()[0]} ({sys.executable})")
+    print(f"Platform: {'Termux' if is_termux() else sys.platform}")
+
+    ok_all = True
+
+    # 1. Required Python modules
+    required = ["requests", "reportlab", "boto3", "flask", "patchright"]
+    optional = ["google.genai", "openai"]
+    for mod in required:
+        try:
+            __import__(mod)
+            print(f"[OK]   package: {mod}")
+        except Exception as e:
+            print(f"[FAIL] package: {mod} ({e.__class__.__name__})")
+            ok_all = False
+    for mod in optional:
+        try:
+            __import__(mod)
+            print(f"[OK]   optional: {mod}")
+        except Exception:
+            print(f"[WARN] optional missing: {mod}")
+
+    # 2. Chromium availability
+    sys_chrome = find_chromium()
+    if sys_chrome:
+        print(f"[OK]   system Chromium: {sys_chrome}")
+    else:
+        # Check Playwright/Patchright bundled browser
+        found_pw = False
+        for root in (
+            os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+            "/ms-playwright",
+            str(Path.home() / ".cache" / "ms-playwright"),
+            str(Path.home() / "AppData" / "Local" / "ms-playwright"),
+        ):
+            if root and Path(root).is_dir():
+                if any(p.name.startswith("chromium") for p in Path(root).iterdir()):
+                    print(f"[OK]   Patchright Chromium dir: {root}")
+                    found_pw = True
+                    break
+        if not found_pw:
+            print("[FAIL] No Chromium found (install chromium via apt on Debian/Termux or run `python -m patchright install chromium`)")
+            ok_all = False
+
+    # 3. Resume generator + bundled PDF
+    bundled_pdf = HERE / "resume" / "cv-pragma-edge-trainee.pdf"
+    resume_py = HERE / "resume" / "resume.py"
+    print(f"[{'OK' if resume_py.exists() else 'FAIL'}]   resume generator: {resume_py.name}")
+    print(f"[{'OK' if bundled_pdf.exists() else 'WARN'}]   default resume PDF: {bundled_pdf.name}")
+    if not resume_py.exists():
+        ok_all = False
+
+    # 4. R2 sync
     try:
-        import git_updater
-        return git_updater.check_and_apply_updates()
-    except Exception:
-        return False
+        import r2_sync
+        if r2_sync.configured():
+            print("[OK]   R2 configured (tools/.r2.env or env vars)")
+        else:
+            print("[WARN] R2 not configured — session will stay local only")
+    except Exception as exc:
+        print(f"[WARN] R2 check failed: {exc}")
+
+    # 5. AI provider
+    try:
+        import ai_assist
+        prov = ai_assist.provider()
+        if prov:
+            cfg = ai_assist.get_config()
+            model = cfg["gemini_model"] if prov == "gemini" else cfg["grok_model"]
+            print(f"[OK]   AI provider: {prov} ({model})")
+        else:
+            print("[WARN] AI key not set — falling back to rule-based answers only")
+    except Exception as exc:
+        print(f"[WARN] AI check failed: {exc}")
+
+    # 6. LinkedIn session cookies
+    if COOKIES_FILE.exists():
+        try:
+            cookies = json.loads(COOKIES_FILE.read_text(encoding="utf-8"))
+            li_at = [c for c in cookies if c.get("name") == "li_at" and c.get("value")]
+            if li_at:
+                exp = li_at[0].get("expires", -1)
+                if exp > 0 and exp < time.time():
+                    print("[FAIL] LinkedIn cookie li_at is EXPIRED — re-run seed_session.py on PC")
+                    ok_all = False
+                else:
+                    exp_s = time.strftime("%Y-%m-%d", time.localtime(exp)) if exp > 0 else "session"
+                    print(f"[OK]   LinkedIn cookies: {len(cookies)} loaded (li_at expires {exp_s})")
+            else:
+                print("[FAIL] LinkedIn cookies.json missing li_at token")
+                ok_all = False
+        except Exception as exc:
+            print(f"[FAIL] Could not read cookies.json: {exc}")
+            ok_all = False
+    else:
+        print("[WARN] No local tools/.session/cookies.json yet (will pull from R2 on start if configured)")
+
+    # 7. Progress
+    print(f"[INFO] Applied so far: {count_applied()}")
+    print("=== Result:", "READY ===" if ok_all else "ISSUES FOUND (see [FAIL] lines above) ===")
+    return 0 if ok_all else 1
 
 
-def run_supervisor(target: int = 1000) -> None:
+def show_status() -> int:
+    print("=== LinkedIn Marathon Status ===")
+    if STATUS_FILE.exists():
+        print(STATUS_FILE.read_text(encoding="utf-8").strip())
+    else:
+        print("applied: (no status file yet)")
+    if DAILY_FILE.exists():
+        print(f"today:   {DAILY_FILE.read_text(encoding='utf-8').strip()}")
+    if HEALTH_FILE.exists():
+        print(f"health:  {HEALTH_FILE.read_text(encoding='utf-8').strip()}")
+    if MARATHON_LOG.exists():
+        lines = MARATHON_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        print("--- Recent marathon log ---")
+        for line in lines[-12:]:
+            print(line)
+    return 0
+
+
+def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> None:
     """Infinite self-healing watchdog loop."""
+    global _active_proc
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
     log("==================================================")
     log("24/7 Autonomous Job Application Engine Starting...")
-    log(f"Platform: {'Android Termux' if is_termux() else 'Desktop/Windows'}")
+    log(f"Platform: {'Android Termux' if is_termux() else sys.platform}")
     log(f"Target: {target} applications")
     log("==================================================")
 
     acquire_termux_wake_lock()
+    _start_git_updater_thread(poll_interval=300)
 
     restarts = 0
     consecutive_fast_crashes = 0
     marathon_script = HERE / "run_local.py"
 
-    while True:
-        try:
-            # 1. Check for GitHub updates / hotfixes
-            updated = check_git_hotfixes()
-            if updated:
-                log("Codebase auto-updated from GitHub before next cycle")
+    try:
+        while not _shutdown_event.is_set():
+            try:
+                # 1. Cleanup stale locks & orphaned browsers
+                lock_file = HERE / ".marathon.lock"
+                if lock_file.exists():
+                    try:
+                        lock_file.unlink()
+                    except OSError:
+                        pass
+                cleanup_lingering_browsers()
 
-            # 2. Cleanup stale locks & orphaned processes
-            lock_file = HERE / ".marathon.lock"
-            if lock_file.exists():
-                try:
-                    lock_file.unlink()
-                except OSError:
-                    pass
-            cleanup_lingering_browsers()
+                # 2. Update Health Status
+                write_health(restarts, "running", 0)
 
-            # 3. Update Health Status
-            write_health(restarts, "running", 0)
+                # 3. Launch Marathon Process
+                start_time = time.time()
+                log(f"[Cycle {restarts + 1}] Launching marathon process...")
 
-            # 4. Launch Marathon Process
-            start_time = time.time()
-            log(f"[Cycle {restarts + 1}] Launching marathon process...")
-            
-            cmd = [sys.executable, str(marathon_script), "--target", str(target)]
-            proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
-            exit_code = proc.wait()
+                cmd = [sys.executable, str(marathon_script), "--target", str(target)]
+                if extra_args:
+                    cmd.extend(extra_args)
+                _active_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+                exit_code = _active_proc.wait()
 
-            duration = time.time() - start_time
-            log(f"Marathon process exited with code {exit_code} (ran for {duration:.1f}s)")
+                duration = time.time() - start_time
+                log(f"Marathon process exited with code {exit_code} (ran for {duration:.1f}s)")
 
-            restarts += 1
-            write_health(restarts, "crashed" if exit_code != 0 else "restarting", exit_code)
+                if _shutdown_event.is_set():
+                    break
 
-            # Handle fast crash backoff (if crashes in under 10 seconds)
-            if duration < 10:
-                consecutive_fast_crashes += 1
-                cooldown = min(180, 10 * (2 ** (consecutive_fast_crashes - 1)))
-                log(f"Rapid exit detected ({consecutive_fast_crashes} in a row); cooling down {cooldown}s...")
-                time.sleep(cooldown)
-            else:
-                consecutive_fast_crashes = 0
-                time.sleep(3)
+                # Clean exit with target reached -> stop restarting
+                if exit_code == 0 and count_applied() >= target:
+                    write_health(restarts, "target_reached", 0)
+                    log(f"Target {target} reached! Watchdog exiting cleanly.")
+                    break
 
-        except KeyboardInterrupt:
-            log("Watchdog stopped by user (Ctrl+C)")
-            release_termux_wake_lock()
-            break
-        except Exception as exc:
-            log(f"Supervisor error: {exc}; self-healing in 10s...")
-            time.sleep(10)
+                restarts += 1
+                write_health(restarts, "crashed" if exit_code != 0 else "restarting", exit_code)
+
+                if duration < 15:
+                    consecutive_fast_crashes += 1
+                    cooldown = min(180, 10 * (2 ** (consecutive_fast_crashes - 1)))
+                    log(f"Rapid exit detected ({consecutive_fast_crashes} in a row); cooling down {cooldown}s...")
+                    _shutdown_event.wait(cooldown)
+                else:
+                    consecutive_fast_crashes = 0
+                    _shutdown_event.wait(5)
+
+            except Exception as exc:
+                log(f"Supervisor error: {exc}; self-healing in 10s...")
+                _shutdown_event.wait(10)
+    finally:
+        write_health(restarts, "stopped", 0)
+        release_termux_wake_lock()
+        log("Watchdog stopped.")
+
+
+def main() -> int:
+    if "--doctor" in sys.argv:
+        return run_doctor()
+    if "--status" in sys.argv:
+        return show_status()
+
+    target_count = int(os.environ.get("TARGET", "1000"))
+    extra: list[str] = []
+    skip_next = False
+    for i, arg in enumerate(sys.argv[1:], start=1):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--target" and i + 1 < len(sys.argv):
+            target_count = int(sys.argv[i + 1])
+            skip_next = True
+        elif arg in ("--headed",):
+            extra.append(arg)
+
+    run_supervisor(target_count, extra)
+    return 0
 
 
 if __name__ == "__main__":
-    target_count = 1000
-    if "--target" in sys.argv:
-        idx = sys.argv.index("--target")
-        if idx + 1 < len(sys.argv):
-            target_count = int(sys.argv[idx + 1])
-    run_supervisor(target_count)
+    raise SystemExit(main())

@@ -11,6 +11,10 @@ patchright==1.62.1
 # --- Web server (Render entry point: /health + supervisor) ---
 flask>=3.0,<4
 
+# --- HTTP search + env loading ---
+requests>=2.31
+python-dotenv>=1.0
+
 # --- Cloudflare R2 session sync (S3-compatible) ---
 boto3>=1.35
 

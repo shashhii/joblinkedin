@@ -45,8 +45,8 @@ except ImportError:
 RESUME_DATA = {
     "personal": {
         "name": "SHASHIKUMAR S",
-        "phone": "+91 95380 80482",
-        "email": "admin@shashhii.online",
+        "phone": "+91 84312 50682",
+        "email": "shashikumar69440@gmail.com",
         "linkedin": "linkedin.com/in/shashhii",
         "github": "github.com/shashhii",
         "leetcode": "leetcode.com/u/shashi_0804",
@@ -57,7 +57,7 @@ RESUME_DATA = {
         {
             "institution": "Maharaja Institute of Technology, Mysore",
             "degree": "Bachelor of Engineering in Computer Science & Engineering",
-            "cgpa": "7.9 / 10",
+            "cgpa": "7.83 / 10",
             "start": "Dec 2022",
             "end": "May 2026"
         }
@@ -67,7 +67,7 @@ RESUME_DATA = {
             "title": "App Development Intern",
             "company": "MindMatrixEd\u2014E-Learning Providers, Bengaluru, KA",
             "start": "Jan 2026",
-            "end": "June 2026",
+            "end": "Present",
             "bullets": [
                 {
                     "text": "Developing a production-grade Android application integrating Generative AI features to deliver personalized, industry-aligned learning experiences for engineering students.",
@@ -97,30 +97,30 @@ RESUME_DATA = {
             ]
         },
         {
-            "title": "Web Development Intern",
+            "title": "App Development Intern",
             "company": "TechnoHacks Solutions Pvt. Ltd., Mysore, KA",
-            "start": "Aug 2025",
-            "end": "Oct 2025",
+            "start": "Jul 2025",
+            "end": "Aug 2025",
             "bullets": [
                 {
-                    "text": "Engineered responsive, production-ready web applications using HTML, CSS, JavaScript, and React.js, implementing responsive design and performance optimization techniques.",
-                    "keywords": ["HTML", "CSS", "JavaScript", "React.js", "responsive"],
-                    "bold_phrases": ["responsive, production-ready web applications", "HTML, CSS, JavaScript, and React.js", "performance optimization"]
+                    "text": "Engineered responsive, production-ready mobile interfaces using Flutter, applying advanced state management and performance optimization techniques.",
+                    "keywords": ["Flutter", "mobile", "state management", "responsive", "performance"],
+                    "bold_phrases": ["responsive, production-ready mobile interfaces", "Flutter", "state management", "performance optimization"]
                 },
                 {
-                    "text": "Utilized Visual Studio Code, Git, and browser Developer Tools for end-to-end web development, including debugging, cross-browser testing, and integration of REST APIs.",
-                    "keywords": ["VS Code", "Git", "Developer Tools", "REST APIs"],
-                    "bold_phrases": ["Visual Studio Code, Git, and browser Developer Tools", "end-to-end web development", "REST APIs"]
+                    "text": "Utilized Android Studio for end-to-end Android app development including debugging, emulator testing, and integration of platform-specific features.",
+                    "keywords": ["Android Studio", "Android", "debugging", "testing", "mobile"],
+                    "bold_phrases": ["Android Studio", "end-to-end Android app development", "debugging, emulator testing"]
                 },
                 {
-                    "text": "Applied advanced JavaScript, React.js, and Node.js concepts to build modular application architecture, reusable components, and clean code, reducing development time by 30%.",
-                    "keywords": ["JavaScript", "React.js", "Node.js", "modular", "clean code"],
-                    "bold_phrases": ["advanced JavaScript, React.js, and Node.js concepts", "modular application architecture", "reusable components", "30%"]
+                    "text": "Applied advanced Dart concepts to build modular app architecture, reusable components, and clean code, reducing development time by 30%.",
+                    "keywords": ["Dart", "modular", "reusable", "clean code", "architecture"],
+                    "bold_phrases": ["advanced Dart concepts", "modular app architecture", "reusable components", "30%"]
                 },
                 {
-                    "text": "Delivered 2 fully functional web applications within a 6-week internship cycle, meeting all project milestones on schedule while ensuring responsive performance, accessibility, and code quality.",
-                    "keywords": ["applications", "internship", "milestones"],
-                    "bold_phrases": ["2 fully functional web applications", "6-week internship cycle", "responsive performance, accessibility, and code quality"]
+                    "text": "Delivered 2 fully functional mobile applications within a 6-week internship cycle, meeting all project milestones on schedule.",
+                    "keywords": ["mobile", "applications", "internship", "milestones"],
+                    "bold_phrases": ["2 fully functional mobile applications", "6-week internship cycle"]
                 }
             ]
         }
@@ -129,8 +129,8 @@ RESUME_DATA = {
         {
             "title": "Camouflaged Object Detection (COD)",
             "tech": "Python, SINet V2, PyTorch, TensorFlow, CUDA",
-            "start": "Jul 2025",
-            "end": "Aug 2025",
+            "start": "Aug 2025",
+            "end": "Present",
             "github": "github.com/shashhii/COD",
             "link": "cod-769q.onrender.com",
             "bullets": [
@@ -316,17 +316,26 @@ def extract_keywords(text):
     return keywords
 
 
+def _kw_matches(keyword, text_lower):
+    """Word-boundary match for short keywords so 'ai' never matches 'tailwind'."""
+    if not keyword:
+        return False
+    if len(keyword) <= 4 or keyword in ('java', 'node', 'react', 'next', 'dart', 'flask'):
+        return re.search(r'(?<![a-z0-9])' + re.escape(keyword) + r'(?![a-z0-9])', text_lower) is not None
+    return keyword in text_lower
+
+
 def score_text(text, job_keywords):
     """Score a text string against job keywords."""
     text_lower = text.lower()
     score = 0.0
     for keyword, count in job_keywords.items():
-        if keyword in text_lower:
+        if _kw_matches(keyword, text_lower):
             score += count * 2
         for syn_key, syn_list in TECH_SYNONYMS.items():
             if keyword == syn_key or keyword in syn_list:
                 for syn in [syn_key] + syn_list:
-                    if syn in text_lower:
+                    if _kw_matches(syn, text_lower):
                         score += count
                         break
     return score
@@ -798,14 +807,71 @@ def tailor_projects(projects, job_keywords):
     return scored_projects
 
 
+def get_allowed_skills(skills):
+    """Return the exact verified set of skills from RESUME_DATA (never invent skills)."""
+    allowed = []
+    for _cat, items in skills.items():
+        for item in items:
+            if item not in allowed:
+                allowed.append(item)
+    return allowed
+
+
 def tailor_skills(skills, job_keywords):
-    """Identify relevant skills by job match."""
+    """Reorder verified skills so JD-matching skills appear first.
+
+    Strictly fresher-safe: NEVER adds skills outside RESUME_DATA['skills'].
+    """
+    reordered = {}
     relevant = []
     for category, items in skills.items():
-        for skill in items:
-            if score_text(skill, job_keywords) > 0:
+        scored = []
+        for idx, skill in enumerate(items):
+            sc = score_text(skill, job_keywords)
+            if sc > 0:
                 relevant.append(skill)
-    return skills, relevant
+            # Negative original index preserves natural order for ties.
+            scored.append((sc, -idx, skill))
+        scored.sort(reverse=True)
+        reordered[category] = [s for _, _, s in scored]
+    return reordered, relevant
+
+
+def build_fresher_summary(role_hint, matched_skills):
+    """Build a crisp, truthful 2-line fresher summary grounded ONLY in Shashhii.pdf."""
+    role = (role_hint or "Software Developer").strip()
+    # Strip overly senior tokens so the resume ALWAYS stays fresher-scoped.
+    role = re.sub(
+        r"\b(senior|sr\.?|lead|staff|principal|manager|director|architect|sde[- ]?[23]|ii|iii)\b",
+        "", role, flags=re.IGNORECASE,
+    )
+    role = re.sub(r"\s+", " ", role).strip(" -|/,:") or "Software Developer"
+    top_skills = matched_skills[:6] if matched_skills else [
+        "Python", "Java", "React.js", "Node.js", "Flutter", "SQL",
+    ]
+    skills_str = ", ".join(top_skills)
+    return (
+        f"B.E. Computer Science & Engineering graduate (2026, CGPA 7.83/10) "
+        f"targeting fresher {role} opportunities. Hands-on internship experience "
+        f"in Android/Flutter and Generative AI with strong skills in {skills_str}."
+    )
+
+
+def compute_skill_coverage(job_keywords, allowed_skills):
+    """Report which JD tech keywords are covered vs missing (transparency guard)."""
+    allowed_lower = {s.lower() for s in allowed_skills}
+    covered = []
+    missing_from_resume = []
+    for kw in job_keywords:
+        if kw in allowed_lower or any(kw in a for a in allowed_lower):
+            covered.append(kw)
+        elif kw in TECH_SYNONYMS:
+            syns = TECH_SYNONYMS[kw]
+            if any(any(syn in a for a in allowed_lower) for syn in syns):
+                covered.append(kw)
+            else:
+                missing_from_resume.append(kw)
+    return sorted(set(covered)), sorted(set(missing_from_resume))
 
 
 def tailor_certifications(certs, job_keywords):
@@ -838,7 +904,15 @@ def generate_resume(data, job_description=None, output_path='resume.pdf', summar
     skills, relevant_skills = tailor_skills(data['skills'], job_keywords)
     certs = tailor_certifications(data['certifications'], job_keywords) if job_keywords else data['certifications']
 
-    display_summary = summary if summary is not None else data.get('summary', '')
+    # Build a grounded fresher summary when tailoring for a specific job
+    if summary is not None:
+        display_summary = summary
+    elif job_description:
+        m_role = re.search(r"Role:\s*([^\n@]+)", job_description)
+        role_hint = m_role.group(1).split(" at ")[0].strip() if m_role else ""
+        display_summary = build_fresher_summary(role_hint, relevant_skills)
+    else:
+        display_summary = data.get('summary', '')
 
     # Generate PDF
     pdf = ResumePDFGenerator(output_path)
@@ -892,12 +966,20 @@ def generate_resume(data, job_description=None, output_path='resume.pdf', summar
     pdf.save()
     print(f"[+] Resume saved to: {output_path}")
 
+    # Compute strictly grounded skill coverage (zero fabricated skills)
+    allowed_skills = get_allowed_skills(data['skills'])
+    covered_kws, missing_kws = compute_skill_coverage(job_keywords, allowed_skills) if job_keywords else ([], [])
+
     # Print tailoring report
     if job_keywords:
         print(f"\n{'=' * 60}")
-        print("TAILORING REPORT")
+        print("TAILORING REPORT (FRESHER-BOUNDED, ZERO FABRICATED SKILLS)")
         print(f"{'=' * 60}")
         print(f"Job keywords matched: {len([k for k, v in job_keywords.items() if v > 0])}")
+        if covered_kws:
+            print(f"Verified skills covered: {', '.join(covered_kws[:12])}")
+        if missing_kws:
+            print(f"JD skills NOT claimed (not in Shashhii.pdf): {', '.join(missing_kws[:8])}")
         print(f"\nExperience bullets reordered by relevance:")
         for i, exp in enumerate(experience):
             company_short = exp['company'].split('\u2014')[0].strip()
