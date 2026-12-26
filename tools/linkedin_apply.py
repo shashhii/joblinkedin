@@ -102,10 +102,22 @@ def _find_chromium_executable() -> str | None:
 
 def _browser_launch_kwargs(headless: bool) -> dict:
     """Build Patchright launch_persistent_context kwargs (desktop + Termux safe)."""
+    # Clear stale Chromium locks left after a forced stop / crash
+    for lk in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p_lk = PROFILE_DIR / lk
+        if p_lk.exists() or p_lk.is_symlink():
+            try:
+                p_lk.unlink()
+            except OSError:
+                pass
+    # On Termux phone (5+ GB RAM) avoid the 192MB Render V8 heap cap that can crash JS modals
+    args = list(BROWSER_ARGS)
+    if os.environ.get("TERMUX_PROOT", "") == "1":
+        args = [a for a in args if not a.startswith("--js-flags=--max-old-space-size=")]
     kwargs: dict = {
         "user_data_dir": str(PROFILE_DIR),
         "headless": headless,
-        "args": BROWSER_ARGS,
+        "args": args,
         **_proxy_kwargs(),
     }
     if headless:

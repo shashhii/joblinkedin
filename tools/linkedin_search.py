@@ -218,9 +218,8 @@ def _parse_job_cards(html_text: str, location_fallback: str, title_fallback: str
         )
         job_loc = _clean_text(m_loc.group(1)) if m_loc else _clean_text(location_fallback)
 
-        # In guest API responses, f_AL=true filters for Easy Apply server-side
-        # even when the literal "Easy Apply" badge isn't rendered in the card HTML.
-        easy = requested_easy or ("easy apply" in card.lower())
+        # Guest API often ignores f_AL=true; only trust explicit marker or fallback flag.
+        easy = ("easy apply" in card.lower()) or requested_easy
 
         jobs.append({
             "id": job_id,
@@ -411,13 +410,27 @@ def browser_search(headed: bool = False, max_queries: int = 8,
     random.shuffle(search_list)
     search_list = search_list[:max_queries]
 
+    # Clean stale Chromium profile locks left by a killed/crashed process
+    for lk in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p_lk = PROFILE_DIR / lk
+        if p_lk.exists() or p_lk.is_symlink():
+            try:
+                p_lk.unlink()
+            except OSError:
+                pass
+    args = list(BROWSER_ARGS)
+    if os.environ.get("TERMUX_PROOT", "") == "1":
+        args = [a for a in args if not a.startswith("--js-flags=--max-old-space-size=")]
     launch_kwargs = {
         "user_data_dir": str(PROFILE_DIR),
         "headless": not headed,
-        "no_viewport": True,
-        "args": BROWSER_ARGS,
+        "viewport": {"width": 1280, "height": 800} if not headed else None,
+        "args": args,
         **_proxy_kwargs(),
     }
+    if headed:
+        launch_kwargs.pop("viewport", None)
+        launch_kwargs["no_viewport"] = True
     exe = _find_chromium_executable()
     if exe:
         launch_kwargs["executable_path"] = exe
@@ -482,6 +495,7 @@ def main() -> int:
     fresh = "--fresh" in sys.argv
     headed = "--headed" in sys.argv
     force_browser = "--browser" in sys.argv
+    force_http = "--http" in sys.argv
     if fresh:
         try:
             if RESULTS_FILE.exists():
@@ -489,26 +503,29 @@ def main() -> int:
         except OSError:
             pass
 
-    # 1. High-speed Direct HTTP Search Engine (Primary)
-    if not force_browser:
+    # LinkedIn's guest HTTP endpoint ignores f_AL=true (returns external apply jobs).
+    # When we have a logged-in session, prefer authenticated browser search first
+    # so queued jobs actually have the Easy Apply button!
+    has_session = COOKIE_FILE.exists() or (PROFILE_DIR.is_dir() and any(PROFILE_DIR.iterdir()))
+    if not force_http and (force_browser or has_session):
         try:
-            jobs = http_search(max_target_jobs=160)
+            jobs = browser_search(headed=headed, max_queries=8, max_target_jobs=80)
             if jobs:
                 _save_results(jobs)
-                print(f"[done] {len(jobs)} unique jobs -> {RESULTS_FILE}", flush=True)
+                print(f"[done] {len(jobs)} unique Easy Apply jobs (browser) -> {RESULTS_FILE}", flush=True)
                 return 0
         except Exception as exc:
-            print(f"[search] HTTP search error: {exc}", flush=True)
+            print(f"[search] browser search error: {exc}", flush=True)
 
-    # 2. Browser Search Fallback (if HTTP returned 0 jobs or --browser passed)
+    # HTTP Search Fallback (when unauthenticated or browser search returned 0)
     try:
-        jobs = browser_search(headed=headed)
+        jobs = http_search(max_target_jobs=160)
         if jobs:
             _save_results(jobs)
-            print(f"[done] {len(jobs)} unique jobs (browser) -> {RESULTS_FILE}", flush=True)
+            print(f"[done] {len(jobs)} unique jobs (HTTP) -> {RESULTS_FILE}", flush=True)
             return 0
     except Exception as exc:
-        print(f"[search] browser fallback error: {exc}", flush=True)
+        print(f"[search] HTTP search error: {exc}", flush=True)
 
     print("[done] 0 jobs found", flush=True)
     return 0
