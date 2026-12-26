@@ -798,6 +798,96 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
     return submitted
 
 
+def _fill_hirist_screening(page) -> bool:
+    """Fill Hirist's screening questionnaire using linkedin_apply rules + AI fallback."""
+    # Wait for the screening form SPA to finish hydrating
+    for _ in range(15):
+        txt = (page.inner_text("body") or "").strip()
+        if "submit application" in txt.lower() or "submit a form" in txt.lower():
+            break
+        time.sleep(1.0)
+
+    # Answer every visible empty textarea using its question container text
+    tas = page.locator("textarea")
+    for i in range(tas.count()):
+        ta = tas.nth(i)
+        try:
+            if not ta.is_visible(timeout=400) or (ta.input_value() or "").strip():
+                continue
+            q_text = ta.evaluate(
+                """el => {
+                    let n = el.parentElement;
+                    for (let d = 0; d < 7 && n; d++) {
+                        const t = (n.innerText || '').trim();
+                        const cleaned = t.replace(/\\d+\\s*characters left/gi, '').trim();
+                        if (cleaned && cleaned.length > 8 && cleaned.length < 400) return cleaned;
+                        n = n.parentElement;
+                    }
+                    return el.placeholder || '';
+                }"""
+            )
+            ans = la.resolve_question(q_text)
+            if ans is None and la.ai_assist is not None and q_text.strip():
+                try:
+                    ans = la.ai_assist.answer_question(q_text)
+                except Exception:
+                    pass
+            if ans is None:
+                ql = q_text.lower()
+                if any(k in ql for k in ("notice", "availability", "ctc", "salary")):
+                    ans = "0"
+                elif any(k in ql for k in ("experience", "years")):
+                    ans = "1"
+                else:
+                    ans = "Yes"
+            ta.click(timeout=1500)
+            ta.fill(str(ans))
+            log(f"Hirist answered textarea[{i}]: {q_text.splitlines()[0][:50]!r} -> {str(ans)[:40]}")
+        except Exception as exc:
+            log(f"Hirist textarea[{i}] error: {exc.__class__.__name__}")
+
+    # Answer YES/NO radio/button groups on Hirist screening
+    try:
+        yes_btns = page.locator("label:has-text('YES'), label:has-text('Yes'), input[type='radio']")
+        # Prefer clicking YES labels for office/relocation/skill questions
+        for i in range(min(page.locator("label").count(), 20)):
+            lbl = page.locator("label").nth(i)
+            try:
+                if not lbl.is_visible(timeout=200):
+                    continue
+                lt = (lbl.inner_text() or "").strip().upper()
+                if lt == "YES":
+                    _safe_click(lbl)
+                    time.sleep(0.2)
+            except Exception:
+                continue
+        # Fallback if rendered as clickable text/div without <label>
+        page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('span, div, button'));
+                for (const el of els) {
+                    if (el.offsetParent === null) continue;
+                    const t = (el.innerText || '').trim().toUpperCase();
+                    if (t === 'YES' && el.children.length === 0) {
+                        const parentTxt = ((el.parentElement && el.parentElement.innerText) || '').toUpperCase();
+                        if (parentTxt.includes('NO')) el.click();
+                    }
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+    # Submit the screening form
+    sub = _first_visible(page, "button:has-text('Submit Application'), button[type='submit']:has-text('Submit')", timeout_ms=4000)
+    if not sub:
+        return False
+    _safe_click(sub)
+    time.sleep(4.0)
+    body_low = (page.inner_text("body") or "").lower()
+    return any(k in body_low for k in ("applied successfully", "application submitted", "already applied", "thank you", "you have applied")) or "screening" not in page.url.lower()
+
+
 def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
     """Open Hirist jobfeed filtered to 0-1 yrs / fresher roles and click Apply."""
     if not has_any_session_source("hirist"):
@@ -858,7 +948,13 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
                     time.sleep(5.0)
                     body_low = (page.inner_text("body") or "").lower()
                     if "screening" in page.url.lower():
-                        log(f"Hirist SCREENING (opened screening form): {title} -> {page.url}")
+                        log(f"Hirist filling screening form: {title}")
+                        if _fill_hirist_screening(page):
+                            mark_applied(f"hirist:{jurl.split('-')[-1]}")
+                            submitted += 1
+                            log(f"Hirist DONE:submitted -> {title}")
+                        else:
+                            log(f"Hirist REVIEW (screening needs manual check): {title} -> {page.url}")
                     elif "applied" in body_low:
                         mark_applied(f"hirist:{jurl.split('-')[-1]}")
                         submitted += 1
