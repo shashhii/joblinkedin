@@ -28,7 +28,7 @@ DISQUALIFY_TITLE_PATTERNS = [
     r"\b(manager|lead|leader|team lead|tech lead|engineering lead|scrum master)\b",
     r"\b(ic4|ic5|ic6|pmts|smts|dmts)\b",
     r"\b(sde|software engineer|software developer|developer|engineer)\s*[-–/]?\s*(2|3|4|ii|iii|iv)\b",
-    r"\b([3-9]|1\d)\s*\+?\s*(?:[-–to]+\s*\d+\s*)?(?:years?|yrs?)\b",
+    r"\(?\b([3-9]|1\d)\s*\+?\s*(?:[-–to]+\s*\d+\s*)?\)?\s*(?:years?|yrs?|yoe)\b",
     r"\b(human resources|hr\b|recruiter|talent acquisition|sales executive|accountant)\b",
     r"\b(copywriter|video editor|social media|marketing|content writer|graphic design)\b",
     r"\b(customer support|telecaller|bpo|data entry|nursing|medical doctor|legal counsel)\b",
