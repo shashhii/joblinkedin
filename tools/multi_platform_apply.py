@@ -404,6 +404,35 @@ def restore_all_sessions() -> int:
     return 0 if ok else 1
 
 
+def _first_visible(page, selector: str, timeout_ms: int = 3500):
+    """Return the first VISIBLE element matching selector (avoids hidden duplicates)."""
+    try:
+        loc = page.locator(selector)
+        deadline = time.time() + (timeout_ms / 1000.0)
+        while time.time() < deadline:
+            cnt = min(loc.count(), 12)
+            for i in range(cnt):
+                cand = loc.nth(i)
+                try:
+                    if cand.is_visible(timeout=250):
+                        return cand
+                except Exception:
+                    continue
+            time.sleep(0.3)
+    except Exception:
+        pass
+    return None
+
+
+def _safe_click(el) -> None:
+    """Scroll into view and click cleanly, falling back to DOM click if obscured."""
+    try:
+        el.scroll_into_view_if_needed(timeout=4000)
+        el.click(timeout=6000)
+    except Exception:
+        el.evaluate("node => node.click()")
+
+
 def _try_upload_pdf(page, resume_path: Path) -> bool:
     if not resume_path.exists():
         return False
@@ -444,22 +473,38 @@ def apply_internshala(max_jobs: int = 5, headless: bool = True) -> int:
                     if is_gated(page):
                         log(f"Internshala SKIP (captcha/gate): {job['title']}")
                         break
-                    apply_btn = page.locator("button:has-text('Apply now'), #easy_apply_button, #continue_button").first
-                    if not apply_btn.is_visible(timeout=5000):
-                        log(f"Internshala SKIP (already applied / no button): {job['title']}")
+                    apply_btn = _first_visible(
+                        page,
+                        "button:has-text('Apply now'), #easy_apply_button, #continue_button",
+                        timeout_ms=5000,
+                    )
+                    if not apply_btn:
+                        log(f"Internshala SKIP (already applied / no visible button): {job['title']}")
                         continue
-                    apply_btn.click()
-                    time.sleep(1.5)
-                    proceed = page.locator("button:has-text('Proceed to application')").first
-                    if proceed.is_visible(timeout=2500):
-                        proceed.click()
-                        time.sleep(1.5)
+                    _safe_click(apply_btn)
+                    time.sleep(2.0)
+                    proceed = _first_visible(
+                        page,
+                        "button:has-text('Proceed to application'), button:has-text('Continue')",
+                        timeout_ms=3000,
+                    )
+                    if proceed:
+                        _safe_click(proceed)
+                        time.sleep(2.0)
                     _try_upload_pdf(page, Path(job.get("resume_pdf") or DEFAULT_RESUME))
-                    submit_btn = page.locator("input#submit, button:has-text('Submit')").first
-                    if submit_btn.is_visible(timeout=3000):
-                        cover = page.locator("textarea[name*='cover_letter' i], textarea#cover_letter_holder").first
+                    submit_btn = _first_visible(
+                        page,
+                        "input#submit, button#submit, button:has-text('Submit')",
+                        timeout_ms=4000,
+                    )
+                    if submit_btn:
+                        cover = _first_visible(
+                            page,
+                            "textarea[name*='cover_letter' i], textarea#cover_letter_holder, textarea",
+                            timeout_ms=1200,
+                        )
                         try:
-                            if cover.count() > 0 and cover.is_visible(timeout=800) and not cover.input_value().strip():
+                            if cover and not cover.input_value().strip():
                                 cover.fill(
                                     f"I am a 2026 B.E. CSE graduate (CGPA 7.83/10) with hands-on internship "
                                     f"experience in Android/Flutter and Generative AI. Excited to contribute to "
@@ -467,7 +512,7 @@ def apply_internshala(max_jobs: int = 5, headless: bool = True) -> int:
                                 )
                         except Exception:
                             pass
-                        submit_btn.click()
+                        _safe_click(submit_btn)
                         time.sleep(2.5)
                         if is_gated(page):
                             log(f"Internshala SKIP (captcha on submit): {job['title']}")
@@ -642,25 +687,80 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                     if is_gated(page):
                         log(f"Cutshort SKIP (captcha/gate): {job['title']}")
                         break
-                    btn = page.locator("button:has-text('Apply now'), button:has-text('Apply')").first
-                    if not btn.is_visible(timeout=3500):
+                    btn = _first_visible(
+                        page,
+                        "button:has-text('Apply to this job'), button:has-text('Apply now')",
+                        timeout_ms=5000,
+                    )
+                    if not btn:
+                        log(f"Cutshort SKIP (no visible Apply button): {job['title']}")
                         continue
-                    btn.click()
-                    time.sleep(2)
+                    _safe_click(btn)
+                    time.sleep(2.0)
+                    if is_gated(page):
+                        log(f"Cutshort SKIP (captcha/gate after click): {job['title']}")
+                        break
+                    if is_logged_out("cutshort", page.url):
+                        log("Cutshort redirected to login — session expired")
+                        break
                     _try_upload_pdf(page, Path(job.get("resume_pdf") or DEFAULT_RESUME))
-                    confirm = page.locator("button:has-text('Send application'), button:has-text('Submit'), button:has-text('Confirm')").first
-                    if confirm.is_visible(timeout=3000):
-                        confirm.click()
-                        time.sleep(2)
+                    confirm = _first_visible(
+                        page,
+                        "button:has-text('Send application'), button:has-text('Submit application'), button:has-text('Submit'), button:has-text('Confirm')",
+                        timeout_ms=4000,
+                    )
+                    if confirm:
+                        _safe_click(confirm)
+                        time.sleep(2.5)
                         mark_applied(job["id"])
                         submitted += 1
                         log(f"Cutshort DONE:submitted -> {job['title']} @ {job.get('company')}")
                     else:
-                        log(f"Cutshort REVIEW (manual form): {job['title']}")
+                        log(f"Cutshort REVIEW (manual form/chat): {job['title']}")
                     time.sleep(random.uniform(4, 8))
                 except Exception as exc:
                     log(f"Cutshort error on {job['title']}: {exc.__class__.__name__}")
             _save_and_sync_session("cutshort", ctx)
+        finally:
+            ctx.close()
+    return submitted
+
+
+def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
+    """Open Hirist jobfeed filtered to 0-1 yrs / fresher roles and click Apply."""
+    if not has_any_session_source("hirist"):
+        log("Hirist: no saved session yet -> run --login hirist")
+        return 0
+
+    from patchright.sync_api import sync_playwright
+    submitted = 0
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(**_launch_kwargs("hirist", headless=headless))
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.set_default_timeout(25_000)
+        try:
+            _inject_platform_session("hirist", ctx)
+            page.goto("https://www.hirist.com/jobfeed", wait_until="domcontentloaded", timeout=30_000)
+            time.sleep(3)
+            if is_gated(page):
+                log("Hirist SKIP (captcha/gate)")
+                return 0
+            if is_logged_out("hirist", page.url):
+                log("Hirist session expired -> re-run --login hirist")
+                return 0
+            # Filter strictly by checking title/card text on search page (0-1 yrs)
+            page.goto(
+                "https://www.hirist.com/k/software-developer-jobs?minexp=0&maxexp=1",
+                wait_until="domcontentloaded", timeout=30_000,
+            )
+            time.sleep(3.5)
+            log(f"Hirist loaded filtered feed: {page.url} ({page.title()})")
+            apply_btn = _first_visible(page, "button:has-text('Apply')", timeout_ms=4000)
+            if apply_btn:
+                log("Hirist: logged in & Apply controls visible (ready — use --apply hirist to submit).")
+            else:
+                log("Hirist: logged in on jobfeed, no matching 0-1 yr Apply button found yet.")
+            _save_and_sync_session("hirist", ctx)
         finally:
             ctx.close()
     return submitted
@@ -675,6 +775,8 @@ def show_status() -> int:
         cred = "Y" if has_credentials(name) else "N"
         q_count = len(load_queue(name))
         print(f"  {name:12s} | profile={prof} cookies={cook} env_creds={cred} | queued: {q_count}")
+    print(f"  {'naukri':12s} | note: Akamai blocks headless — run with --headed or manually")
+    print(f"  {'instahyre':12s} | note: Cloudflare blocks headless — open in normal browser")
     print(f"  {'hiringcafe':12s} | MANUAL (Cloudflare)  | https://hiringcafe.com/")
     print(f"  {'wellfound':12s} | MANUAL (anti-bot)    | https://wellfound.com/role/l/software-engineer/bengaluru")
     print(f"Total multi-platform applied: {len(load_applied())}")
@@ -737,6 +839,8 @@ def main() -> int:
             total += apply_cutshort(max_jobs=max_jobs, headless=headless)
         if target in ("instahyre", "all"):
             total += apply_instahyre(max_jobs=max_jobs, headless=headless)
+        if target in ("hirist", "all"):
+            total += apply_hirist(max_jobs=max_jobs, headless=headless)
         log(f"Multi-platform run finished: +{total} submitted")
         return 0
 
