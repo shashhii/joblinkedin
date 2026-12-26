@@ -519,12 +519,24 @@ def run_batch(job_urls: list[str], resume: Path, headed: bool) -> dict[str, str]
             BATCH_RESULTS_FILE.unlink()
     except OSError:
         pass
+    # Clean stale Chromium profile locks left by a killed/crashed process
+    prof = Path.home() / ".linkedin-mcp" / "profile"
+    for lk in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p_lk = prof / lk
+        if p_lk.exists() or p_lk.is_symlink():
+            try:
+                p_lk.unlink()
+            except OSError:
+                pass
     cmd = [sys.executable, str(APPLY_SCRIPT), "--batch", str(BATCH_URLS_FILE),
            str(resume), "--submit", "--autonomous"]
     if headed:
         cmd.append("--headed")
     try:
+        child_env = os.environ.copy()
+        child_env["PYTHONUNBUFFERED"] = "1"
         proc = subprocess.Popen(cmd, cwd=str(HERE.parent),
+                                env=child_env,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace")
@@ -552,9 +564,15 @@ def run_batch(job_urls: list[str], resume: Path, headed: bool) -> dict[str, str]
                     pass
             log("batch timed out (killed process tree)")
         if out:
-            for line in out.splitlines():
+            lines = out.splitlines()
+            for line in lines:
                 if line.startswith("[batch]"):
                     log(line)
+            # Never swallow crashes silently: log the tail if exit code != 0 or no results
+            if proc.returncode not in (0, None) or not BATCH_RESULTS_FILE.exists():
+                log(f"batch exited rc={proc.returncode} (no results? {not BATCH_RESULTS_FILE.exists()}) — tail:")
+                for tail_line in lines[-12:]:
+                    log(f"  | {tail_line[:160]}")
     except Exception as exc:
         log(f"batch failed: {exc}")
     results: dict[str, str] = {}
