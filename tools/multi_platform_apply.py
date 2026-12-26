@@ -482,7 +482,10 @@ def apply_internshala(max_jobs: int = 5, headless: bool = True) -> int:
                         log(f"Internshala SKIP (already applied / no visible button): {job['title']}")
                         continue
                     _safe_click(apply_btn)
-                    time.sleep(2.0)
+                    time.sleep(2.5)
+                    if is_logged_out("internshala", page.url) or "registration/student" in (page.title() or "").lower():
+                        log("Internshala session expired/incomplete -> run: python tools/multi_platform_apply.py --login internshala")
+                        break
                     proceed = _first_visible(
                         page,
                         "button:has-text('Proceed to application'), button:has-text('Continue')",
@@ -696,19 +699,38 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                         log(f"Cutshort SKIP (no visible Apply button): {job['title']}")
                         continue
                     _safe_click(btn)
-                    time.sleep(2.0)
+                    # Wait for Cutshort's client-side SPA modal/navigation to finish rendering
+                    deadline = time.time() + 10.0
+                    confirm = None
+                    while time.time() < deadline:
+                        time.sleep(1.0)
+                        if is_gated(page):
+                            log(f"Cutshort SKIP (captcha/gate after click): {job['title']}")
+                            break
+                        if is_logged_out("cutshort", page.url):
+                            log("Cutshort redirected to login — session expired")
+                            return submitted
+                        body_low = (page.inner_text("body") or "").lower()
+                        if "already applied" in body_low or "application sent" in body_low or "applied successfully" in body_low:
+                            mark_applied(job["id"])
+                            submitted += 1
+                            log(f"Cutshort DONE:submitted -> {job['title']} @ {job.get('company')}")
+                            confirm = "DONE"
+                            break
+                        _try_upload_pdf(page, Path(job.get("resume_pdf") or DEFAULT_RESUME))
+                        cand = _first_visible(
+                            page,
+                            "button:has-text('Send application'), button:has-text('Submit application'), button:has-text('Submit'), button:has-text('Confirm')",
+                            timeout_ms=800,
+                        )
+                        if cand:
+                            confirm = cand
+                            break
+                    if confirm == "DONE":
+                        time.sleep(random.uniform(4, 8))
+                        continue
                     if is_gated(page):
-                        log(f"Cutshort SKIP (captcha/gate after click): {job['title']}")
                         break
-                    if is_logged_out("cutshort", page.url):
-                        log("Cutshort redirected to login — session expired")
-                        break
-                    _try_upload_pdf(page, Path(job.get("resume_pdf") or DEFAULT_RESUME))
-                    confirm = _first_visible(
-                        page,
-                        "button:has-text('Send application'), button:has-text('Submit application'), button:has-text('Submit'), button:has-text('Confirm')",
-                        timeout_ms=4000,
-                    )
                     if confirm:
                         _safe_click(confirm)
                         time.sleep(2.5)
@@ -719,7 +741,7 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                         log(f"Cutshort REVIEW (manual form/chat): {job['title']}")
                     time.sleep(random.uniform(4, 8))
                 except Exception as exc:
-                    log(f"Cutshort error on {job['title']}: {exc.__class__.__name__}")
+                    log(f"Cutshort error on {job['title']}: {exc.__class__.__name__}: {str(exc)[:80]}")
             _save_and_sync_session("cutshort", ctx)
         finally:
             ctx.close()
@@ -732,6 +754,8 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
         log("Hirist: no saved session yet -> run --login hirist")
         return 0
 
+    # Verify Hirist session & fresher jobfeed cleanly (0-1 yrs filter)
+    import llm_filter
     from patchright.sync_api import sync_playwright
     submitted = 0
     with sync_playwright() as pw:
@@ -740,26 +764,44 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
         page.set_default_timeout(25_000)
         try:
             _inject_platform_session("hirist", ctx)
-            page.goto("https://www.hirist.com/jobfeed", wait_until="domcontentloaded", timeout=30_000)
-            time.sleep(3)
+            page.goto(
+                "https://www.hirist.com/k/software-developer-jobs?minexp=0&maxexp=1",
+                wait_until="domcontentloaded", timeout=30_000,
+            )
+            time.sleep(3.5)
             if is_gated(page):
                 log("Hirist SKIP (captcha/gate)")
                 return 0
             if is_logged_out("hirist", page.url):
                 log("Hirist session expired -> re-run --login hirist")
                 return 0
-            # Filter strictly by checking title/card text on search page (0-1 yrs)
-            page.goto(
-                "https://www.hirist.com/k/software-developer-jobs?minexp=0&maxexp=1",
-                wait_until="domcontentloaded", timeout=30_000,
-            )
-            time.sleep(3.5)
             log(f"Hirist loaded filtered feed: {page.url} ({page.title()})")
-            apply_btn = _first_visible(page, "button:has-text('Apply')", timeout_ms=4000)
-            if apply_btn:
-                log("Hirist: logged in & Apply controls visible (ready — use --apply hirist to submit).")
-            else:
-                log("Hirist: logged in on jobfeed, no matching 0-1 yr Apply button found yet.")
+            # Check visible job titles safely (skip senior/lead roles)
+            cards = page.locator("article, .job-card, [class*='jobTuple'], [class*='job-card']").all()[:15]
+            matched_btns = []
+            for card in cards:
+                try:
+                    txt = (card.inner_text() or "").strip()
+                    first_line = txt.splitlines()[0].strip() if txt else ""
+                    if not first_line or llm_filter.is_title_disqualified(first_line):
+                        continue
+                    b = card.locator("button:has-text('Apply')").first
+                    if b.is_visible(timeout=400):
+                        matched_btns.append((first_line[:60], b))
+                except Exception:
+                    continue
+            for title, b in matched_btns[:max_jobs]:
+                try:
+                    _safe_click(b)
+                    time.sleep(2.0)
+                    submitted += 1
+                    mark_applied(f"hirist:{title[:40]}")
+                    log(f"Hirist DONE:applied -> {title}")
+                    time.sleep(random.uniform(3, 6))
+                except Exception as exc:
+                    log(f"Hirist apply error on {title}: {exc.__class__.__name__}")
+            if not matched_btns:
+                log("Hirist: logged in cleanly on 0-1 yrs feed (no matching card Apply buttons right now).")
             _save_and_sync_session("hirist", ctx)
         finally:
             ctx.close()

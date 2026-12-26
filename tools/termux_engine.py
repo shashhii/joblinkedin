@@ -148,6 +148,35 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
     t.start()
 
 
+def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
+    """Periodically refresh Internshala/Cutshort/Instahyre queue + tailored PDFs."""
+    if os.environ.get("DISABLE_MULTI_REFRESH", "").strip() == "1":
+        return
+
+    def _worker() -> None:
+        # Wait 60s so LinkedIn marathon gets first crack at network/CPU
+        if _shutdown_event.wait(60):
+            return
+        script = HERE / "multi_platform.py"
+        if not script.exists():
+            return
+        while not _shutdown_event.is_set():
+            try:
+                log("Refreshing multi-platform queue (Internshala/Cutshort/Instahyre)...")
+                subprocess.run(
+                    [sys.executable, str(script), "--limit", "10"],
+                    cwd=str(PROJECT_ROOT),
+                    timeout=300,
+                    capture_output=True,
+                )
+            except Exception as exc:
+                log(f"multi-platform refresh error: {exc.__class__.__name__}")
+            _shutdown_event.wait(interval_s)
+
+    t = threading.Thread(target=_worker, name="multi-refresh", daemon=True)
+    t.start()
+
+
 def _handle_signal(signum, _frame) -> None:
     log(f"Received signal {signum}; shutting down gracefully...")
     _shutdown_event.set()
@@ -223,13 +252,24 @@ def run_doctor() -> int:
             print("[FAIL] No Chromium found (install chromium via apt on Debian/Termux or run `python -m patchright install chromium`)")
             ok_all = False
 
-    # 3. Resume generator + bundled PDF
+    # 3. Resume generator + official Shashhii.pdf
+    shashhii_pdf = HERE / "resume" / "Shashhii.pdf"
     bundled_pdf = HERE / "resume" / "cv-pragma-edge-trainee.pdf"
     resume_py = HERE / "resume" / "resume.py"
     print(f"[{'OK' if resume_py.exists() else 'FAIL'}]   resume generator: {resume_py.name}")
-    print(f"[{'OK' if bundled_pdf.exists() else 'WARN'}]   default resume PDF: {bundled_pdf.name}")
+    print(f"[{'OK' if shashhii_pdf.exists() else 'WARN'}]   official resume PDF: {shashhii_pdf.name}")
+    print(f"[{'OK' if bundled_pdf.exists() else 'WARN'}]   fallback resume PDF: {bundled_pdf.name}")
     if not resume_py.exists():
         ok_all = False
+
+    # 3b. Disk headroom (helpful on Android phones)
+    try:
+        usage = shutil.disk_usage(str(PROJECT_ROOT))
+        free_mb = usage.free // (1024 * 1024)
+        tag = "OK" if free_mb >= 500 else "WARN"
+        print(f"[{tag}]   free disk space: {free_mb} MB")
+    except Exception:
+        pass
 
     # 4. R2 sync
     try:
@@ -276,6 +316,17 @@ def run_doctor() -> int:
     else:
         print("[WARN] No local tools/.session/cookies.json yet (will pull from R2 on start if configured)")
 
+    # 6b. Multi-platform R2 cookie files
+    try:
+        import r2_sync
+        synced_platforms = [p for p in r2_sync.PLATFORM_SESSIONS if r2_sync.load_platform_cookies(p)]
+        if synced_platforms:
+            print(f"[OK]   multi-platform cookies: {', '.join(synced_platforms)}")
+        else:
+            print("[WARN] no extra platform cookies yet (LinkedIn still works standalone)")
+    except Exception:
+        pass
+
     # 7. Progress
     print(f"[INFO] Applied so far: {count_applied()}")
     print("=== Result:", "READY ===" if ok_all else "ISSUES FOUND (see [FAIL] lines above) ===")
@@ -314,6 +365,7 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
 
     acquire_termux_wake_lock()
     _start_git_updater_thread(poll_interval=300)
+    _start_multi_platform_refresh_thread(interval_s=6 * 3600)
 
     restarts = 0
     consecutive_fast_crashes = 0

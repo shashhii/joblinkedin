@@ -70,10 +70,18 @@ if [ "${1:-}" = "--inside-debian" ]; then
 fi
 
 if is_termux_host; then
+    echo "[*] Available storage:"
+    df -h "$HOME" 2>/dev/null || true
+
     echo "[1/4] Updating Termux host packages..."
     pkg update -y
     pkg install -y git proot-distro curl
     pkg install -y termux-api 2>/dev/null || true
+
+    if [ -d "$DIR/.git" ]; then
+        echo "[*] Pulling latest fixes from GitHub..."
+        git pull --ff-only 2>/dev/null || true
+    fi
 
     echo "[2/4] Ensuring Debian container is installed (proot-distro)..."
     if ! proot-distro list 2>/dev/null | grep -qiE "debian.*installed"; then
