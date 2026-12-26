@@ -984,6 +984,20 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
     if "authwall" in page.url or "/login" in page.url:
         snap(page, "00-authwall")
         return "FAILED:session-expired"
+    # Also detect logged-out LinkedIn job pages that show the 'Sign in' / 'Join now' guest header
+    try:
+        is_guest = page.evaluate(
+            """() => {
+                const body = (document.body ? document.body.innerText : '').slice(0, 1500);
+                const hasSignIn = !!document.querySelector('a[href*="/login"], button.sign-in-modal__outlet-btn');
+                return hasSignIn && (body.includes('Sign in to see who you already know') || (body.includes('Sign in') && body.includes('Join now')));
+            }"""
+        )
+        if is_guest:
+            snap(page, "00-authwall")
+            return "FAILED:session-expired"
+    except Exception:
+        pass
     snap(page, "01-job-page")
 
     # Per-job tailored resume: robustly extract title, company, and job description

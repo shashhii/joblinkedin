@@ -114,9 +114,17 @@ def save_cookies(cookies: list[dict]) -> None:
 
 
 def export_cookies_from_context(context) -> int:
-    """Pull cookies out of a live browser context and save them locally."""
+    """Pull cookies out of a live browser context and save them locally.
+
+    Safety guard: refuse to overwrite a valid LinkedIn session file if the
+    browser context is logged out (missing ``li_at`` cookie).
+    """
     try:
         cookies = context.cookies()
+        has_li_at = any(c.get("name") == "li_at" and c.get("value") for c in cookies)
+        if not has_li_at:
+            log("refusing to overwrite cookies.json: context has no li_at (logged out)")
+            return 0
         save_cookies(cookies)
         return len(cookies)
     except Exception as exc:
@@ -232,8 +240,15 @@ def upload_session() -> bool:
         return False
     uploaded = 0
     if COOKIES_FILE.exists():
-        _put_text("session/cookies.json", COOKIES_FILE.read_text(encoding="utf-8"))
-        uploaded += 1
+        try:
+            c_data = json.loads(COOKIES_FILE.read_text(encoding="utf-8"))
+            if isinstance(c_data, list) and any(c.get("name") == "li_at" and c.get("value") for c in c_data):
+                _put_text("session/cookies.json", COOKIES_FILE.read_text(encoding="utf-8"))
+                uploaded += 1
+            else:
+                log("skipping cookies.json upload: missing valid li_at token")
+        except Exception:
+            log("skipping cookies.json upload: invalid JSON")
     uploaded += upload_all_platform_sessions()
     for name in STATE_FILES:
         p = HERE / name
