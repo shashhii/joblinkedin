@@ -35,12 +35,15 @@ HERE = Path(__file__).resolve().parent
 SESSION_DIR = HERE / ".session"
 COOKIES_FILE = SESSION_DIR / "cookies.json"
 
-# State files that must survive a Render restart (relative to tools/).
+PLATFORM_SESSIONS = ["internshala", "naukri", "cutshort", "instahyre", "hirist"]
+
+# State files that must survive a Render/phone restart (relative to tools/).
 STATE_FILES = [
     ".applied_jobs.txt",
     ".tried_jobs.txt",
     ".daily_count.txt",
     ".autopilot_results.txt",
+    ".multi_platform_applied.txt",
 ]
 
 R2_PREFIX = "linkedin-marathon"
@@ -138,14 +141,100 @@ def _get_text(key: str) -> str | None:
         return None
 
 
+def platform_cookies_file(platform: str) -> Path:
+    return SESSION_DIR / f"{platform.lower()}_cookies.json"
+
+
+def load_platform_cookies(platform: str) -> list[dict]:
+    p = platform_cookies_file(platform)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_platform_cookies(platform: str, cookies: list[dict]) -> None:
+    try:
+        SESSION_DIR.mkdir(exist_ok=True)
+        platform_cookies_file(platform).write_text(
+            json.dumps(cookies, indent=1), encoding="utf-8"
+        )
+    except OSError as exc:
+        log(f"{platform} cookie save failed: {exc}")
+
+
+def export_platform_cookies_from_context(platform: str, context) -> int:
+    try:
+        cookies = context.cookies()
+        save_platform_cookies(platform, cookies)
+        return len(cookies)
+    except Exception as exc:
+        log(f"{platform} cookie export failed: {exc.__class__.__name__}")
+        return 0
+
+
+def upload_platform_session(platform: str) -> bool:
+    """Push a single platform's cookies JSON to R2."""
+    if not configured():
+        return False
+    p = platform_cookies_file(platform)
+    if not p.exists():
+        return False
+    try:
+        _put_text(f"session/{platform.lower()}_cookies.json", p.read_text(encoding="utf-8"))
+        log(f"uploaded {platform} session to R2")
+        return True
+    except Exception as exc:
+        log(f"{platform} R2 upload failed: {exc.__class__.__name__}")
+        return False
+
+
+def restore_platform_session(platform: str) -> bool:
+    """Pull a single platform's cookies JSON from R2."""
+    if not configured():
+        return False
+    text = _get_text(f"session/{platform.lower()}_cookies.json")
+    if not text:
+        return False
+    try:
+        data = json.loads(text)
+        if isinstance(data, list) and data:
+            save_platform_cookies(platform, data)
+            log(f"restored {platform} session from R2 ({len(data)} cookies)")
+            return True
+    except ValueError:
+        log(f"remote {platform}_cookies.json was invalid JSON; skipped")
+    return False
+
+
+def upload_all_platform_sessions() -> int:
+    count = 0
+    for name in PLATFORM_SESSIONS:
+        if upload_platform_session(name):
+            count += 1
+    return count
+
+
+def restore_all_platform_sessions() -> int:
+    count = 0
+    for name in PLATFORM_SESSIONS:
+        if restore_platform_session(name):
+            count += 1
+    return count
+
+
 def upload_session() -> bool:
-    """Push local cookies + state files to R2. True on success."""
+    """Push local cookies + state files (LinkedIn + multi-platform) to R2."""
     if not configured():
         return False
     uploaded = 0
     if COOKIES_FILE.exists():
         _put_text("session/cookies.json", COOKIES_FILE.read_text(encoding="utf-8"))
         uploaded += 1
+    uploaded += upload_all_platform_sessions()
     for name in STATE_FILES:
         p = HERE / name
         if p.exists():
@@ -156,7 +245,7 @@ def upload_session() -> bool:
 
 
 def restore_session() -> bool:
-    """Pull cookies + state files from R2 into local files. True on success."""
+    """Pull cookies + state files (LinkedIn + multi-platform) from R2."""
     if not configured():
         return False
     restored = 0
@@ -170,6 +259,7 @@ def restore_session() -> bool:
                 restored += 1
         except ValueError:
             log("remote cookies.json was not valid JSON; skipped")
+    restored += restore_all_platform_sessions()
     for name in STATE_FILES:
         text = _get_text(f"state/{name.lstrip('.')}")
         if text is not None:

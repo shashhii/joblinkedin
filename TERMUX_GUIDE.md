@@ -56,8 +56,16 @@ Useful everyday commands:
 ./run_termux.sh --apply-others      # Run auto-apply on logged-in platforms (after --login)
 ./run_termux.sh --login internshala # One-time login (internshala | naukri | cutshort | instahyre | hirist)
 ./run_termux.sh --stop              # Stop the background engine
-./run_termux.sh --target 500  # Override application target
+./run_termux.sh --target 500        # Override application target
 ```
+
+### Zero-Repeat-Login Setup Across All Platforms
+- **LinkedIn** is already synced to Cloudflare R2 (auto-restored on every boot!).
+- For **Internshala, Naukri, Cutshort, Instahyre, and Hirist**:
+  1. Either copy `tools/.platforms.env.example` → `tools/.platforms.env` and fill your email/password once (gitignored — never committed!), then run `python tools/multi_platform_apply.py --auto-login all`, **OR** run `python tools/multi_platform_apply.py --login <site>` once on PC.
+  2. Cookies are automatically saved locally AND uploaded to **Cloudflare R2** (`session/<site>_cookies.json`).
+  3. On your phone, `./run_termux.sh --setup-keys` restores **all** platform sessions from R2 automatically — and every run auto-injects them so you don't log in again!
+  4. *(If a site asks for CAPTCHA/OTP, it pauses cleanly instead of bypassing.)*
 
 ### Step 6: Keep Android From Killing Termux
 1. **Settings → Apps → Termux → Battery → Unrestricted** (disable Battery Optimization / Sleeping Apps).
