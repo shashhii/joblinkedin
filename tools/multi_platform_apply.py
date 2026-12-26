@@ -199,9 +199,22 @@ def is_logged_out(platform_name: str, url: str) -> bool:
     return any(m in u for m in PLATFORMS[platform_name]["logged_out_markers"])
 
 
+# Modern React SPAs (Cutshort, Hirist) blank out/stall under the 192MB Render
+# V8 heap cap and disabled VizDisplayCompositor, so use clean Chromium flags.
+CLEAN_BROWSER_ARGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+
+
 def _launch_kwargs(platform_name: str, headless: bool) -> dict:
     kwargs = la._browser_launch_kwargs(headless=headless)
     kwargs["user_data_dir"] = str(PLATFORMS[platform_name]["profile_dir"])
+    kwargs["args"] = CLEAN_BROWSER_ARGS
     PLATFORMS[platform_name]["profile_dir"].mkdir(parents=True, exist_ok=True)
     return kwargs
 
@@ -693,52 +706,89 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                     btn = _first_visible(
                         page,
                         "button:has-text('Apply to this job'), button:has-text('Apply now')",
-                        timeout_ms=5000,
+                        timeout_ms=6000,
                     )
                     if not btn:
                         log(f"Cutshort SKIP (no visible Apply button): {job['title']}")
                         continue
                     _safe_click(btn)
-                    # Wait for Cutshort's client-side SPA modal/navigation to finish rendering
-                    deadline = time.time() + 10.0
-                    confirm = None
-                    while time.time() < deadline:
-                        time.sleep(1.0)
+
+                    # Step through Cutshort's SPA flow:
+                    # job page ("Apply to this job") -> all-jobs?jobid=... ("Apply now")
+                    # -> "Please verify your data" ("Save and continue") -> final confirm/applied.
+                    done = False
+                    for step in range(8):
+                        time.sleep(3.0)
                         if is_gated(page):
-                            log(f"Cutshort SKIP (captcha/gate after click): {job['title']}")
-                            break
+                            log(f"Cutshort SKIP (captcha/gate): {job['title']}")
+                            return submitted
                         if is_logged_out("cutshort", page.url):
                             log("Cutshort redirected to login — session expired")
                             return submitted
                         body_low = (page.inner_text("body") or "").lower()
-                        if "already applied" in body_low or "application sent" in body_low or "applied successfully" in body_low:
+                        if any(m in body_low for m in (
+                            "you have applied", "already applied", "application sent",
+                            "applied successfully", "application submitted", "applied on",
+                            "your application has been", "message sent", "view conversation",
+                        )):
                             mark_applied(job["id"])
                             submitted += 1
                             log(f"Cutshort DONE:submitted -> {job['title']} @ {job.get('company')}")
-                            confirm = "DONE"
+                            done = True
                             break
-                        _try_upload_pdf(page, Path(job.get("resume_pdf") or DEFAULT_RESUME))
-                        cand = _first_visible(
-                            page,
-                            "button:has-text('Send application'), button:has-text('Submit application'), button:has-text('Submit'), button:has-text('Confirm')",
-                            timeout_ms=800,
-                        )
-                        if cand:
-                            confirm = cand
-                            break
-                    if confirm == "DONE":
-                        time.sleep(random.uniform(4, 8))
-                        continue
-                    if is_gated(page):
+                        # Handle Cutshort's "Please verify your data before applying" required fields
+                        if "not working currently" in body_low:
+                            try:
+                                nwc = page.get_by_text("Not working currently", exact=True).first
+                                if nwc.is_visible(timeout=1000):
+                                    nwc.scroll_into_view_if_needed(timeout=2000)
+                                    nwc.click(timeout=3000)
+                                    time.sleep(0.4)
+                            except Exception:
+                                pass
+                        if "i hereby declare" in body_low:
+                            try:
+                                decl = page.get_by_text("I hereby declare", exact=False).first
+                                if decl.is_visible(timeout=1000):
+                                    decl.scroll_into_view_if_needed(timeout=2000)
+                                    cb = page.locator("input[type='checkbox']").last
+                                    if cb.count() > 0 and not cb.is_checked():
+                                        decl.click(timeout=3000)
+                                        time.sleep(0.4)
+                            except Exception:
+                                pass
+
+                        # Prefer modal confirm/save/send buttons over background 'Apply now'
+                        nxt = None
+                        for btn_sel in (
+                            "button:has-text('Send application')",
+                            "button:has-text('Submit application')",
+                            "button:has-text('Save and continue')",
+                            "button:has-text('Apply without completing profile')",
+                            "button:has-text('Confirm')",
+                            "button:has-text('Submit')",
+                            "button:has-text('Send')",
+                        ):
+                            cand = _first_visible(page, btn_sel, timeout_ms=1000)
+                            if cand:
+                                nxt = cand
+                                break
+                        if not nxt and step == 0:
+                            nxt = _first_visible(page, "button:has-text('Apply now')", timeout_ms=2500)
+                        elif not nxt and "all-jobs" in page.url and step <= 2:
+                            nxt = _first_visible(page, "button:has-text('Apply now')", timeout_ms=1500)
+                        if nxt:
+                            nxt_txt = (nxt.inner_text() or "").strip()
+                            log(f"Cutshort step {step}: clicking {nxt_txt!r} ({job['title']})")
+                            _safe_click(nxt)
+                            continue
+                        # Wait once more for SPA hydration if body is still sparse
+                        if len(body_low.strip()) < 80:
+                            time.sleep(3.0)
+                            continue
                         break
-                    if confirm:
-                        _safe_click(confirm)
-                        time.sleep(2.5)
-                        mark_applied(job["id"])
-                        submitted += 1
-                        log(f"Cutshort DONE:submitted -> {job['title']} @ {job.get('company')}")
-                    else:
-                        log(f"Cutshort REVIEW (manual form/chat): {job['title']}")
+                    if not done:
+                        log(f"Cutshort REVIEW (needs manual step): {job['title']}")
                     time.sleep(random.uniform(4, 8))
                 except Exception as exc:
                     log(f"Cutshort error on {job['title']}: {exc.__class__.__name__}: {str(exc)[:80]}")
@@ -764,44 +814,62 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
         page.set_default_timeout(25_000)
         try:
             _inject_platform_session("hirist", ctx)
-            page.goto(
-                "https://www.hirist.com/k/software-developer-jobs?minexp=0&maxexp=1",
-                wait_until="domcontentloaded", timeout=30_000,
-            )
-            time.sleep(3.5)
+            # /jobfeed returns personalized 0-3 yr matching tech jobs directly
+            page.goto("https://www.hirist.com/jobfeed", wait_until="domcontentloaded", timeout=30_000)
+            time.sleep(4.0)
             if is_gated(page):
                 log("Hirist SKIP (captcha/gate)")
                 return 0
             if is_logged_out("hirist", page.url):
                 log("Hirist session expired -> re-run --login hirist")
                 return 0
-            log(f"Hirist loaded filtered feed: {page.url} ({page.title()})")
-            # Check visible job titles safely (skip senior/lead roles)
-            cards = page.locator("article, .job-card, [class*='jobTuple'], [class*='job-card']").all()[:15]
-            matched_btns = []
-            for card in cards:
-                try:
-                    txt = (card.inner_text() or "").strip()
-                    first_line = txt.splitlines()[0].strip() if txt else ""
-                    if not first_line or llm_filter.is_title_disqualified(first_line):
-                        continue
-                    b = card.locator("button:has-text('Apply')").first
-                    if b.is_visible(timeout=400):
-                        matched_btns.append((first_line[:60], b))
-                except Exception:
+            log(f"Hirist loaded jobfeed: {page.url}")
+            raw_links = page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href*="/j/"]')).slice(0, 20)
+                    .map(a => ({t: (a.innerText || '').trim(), h: a.href.split('?')[0]}))"""
+            )
+            applied_set = load_applied()
+            seen_urls: set[str] = set()
+            candidates: list[tuple[str, str]] = []
+            for item in raw_links:
+                h = item.get("h") or ""
+                t = (item.get("t") or "").splitlines()[0].strip() if item.get("t") else ""
+                if not h or h in seen_urls or f"hirist:{h.split('-')[-1]}" in applied_set:
                     continue
-            for title, b in matched_btns[:max_jobs]:
+                seen_urls.add(h)
+                if not t or llm_filter.is_title_disqualified(t):
+                    continue
+                # Only apply to fresher/junior/0-2 yr roles from feed text
+                full_t = (item.get("t") or "").lower()
+                if any(k in full_t for k in ("0 - ", "1 - 2", "junior", "intern", "fresher")):
+                    candidates.append((t[:70], h))
+
+            for title, jurl in candidates[:max_jobs]:
                 try:
-                    _safe_click(b)
-                    time.sleep(2.0)
-                    submitted += 1
-                    mark_applied(f"hirist:{title[:40]}")
-                    log(f"Hirist DONE:applied -> {title}")
+                    page.goto(jurl, wait_until="domcontentloaded", timeout=30_000)
+                    time.sleep(3.0)
+                    if is_gated(page):
+                        log(f"Hirist SKIP (captcha/gate): {title}")
+                        break
+                    apply_btn = _first_visible(page, "button:has-text('Apply')", timeout_ms=4000)
+                    if not apply_btn:
+                        continue
+                    _safe_click(apply_btn)
+                    time.sleep(5.0)
+                    body_low = (page.inner_text("body") or "").lower()
+                    if "screening" in page.url.lower():
+                        log(f"Hirist SCREENING (opened screening form): {title} -> {page.url}")
+                    elif "applied" in body_low:
+                        mark_applied(f"hirist:{jurl.split('-')[-1]}")
+                        submitted += 1
+                        log(f"Hirist DONE:submitted -> {title}")
+                    else:
+                        log(f"Hirist REVIEW: {title}")
                     time.sleep(random.uniform(3, 6))
                 except Exception as exc:
-                    log(f"Hirist apply error on {title}: {exc.__class__.__name__}")
-            if not matched_btns:
-                log("Hirist: logged in cleanly on 0-1 yrs feed (no matching card Apply buttons right now).")
+                    log(f"Hirist error on {title}: {exc.__class__.__name__}")
+            if not candidates:
+                log("Hirist: logged in cleanly on jobfeed (no 0-2 yr matches right now).")
             _save_and_sync_session("hirist", ctx)
         finally:
             ctx.close()
