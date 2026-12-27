@@ -333,19 +333,37 @@ def http_search(max_target_jobs: int = 160, pages_per_query: int = 2) -> dict[st
     return all_jobs
 
 
+# LinkedIn geoIds so the new /jobs/search-results/ SPA respects target cities
+# instead of collapsing every query to the account's home city.
+GEO_IDS = {
+    "india": "102713980",
+    "bengaluru": "105214831",
+    "bangalore": "105214831",
+    "hyderabad": "105556991",
+    "pune": "114806696",
+    "chennai": "106888327",
+    "mumbai": "115884833",
+    "noida": "104869687",
+    "gurugram": "115828290",
+}
+
+
 def extract_jobs(page) -> list[dict]:
-    """Extract job cards from BOTH classic /jobs/search/ AND new /jobs/search-results/ SPA."""
+    """Extract job cards from new /jobs/search-results/ SPA AND classic /jobs/search/."""
     try:
         raw = page.evaluate(
             """() => {
                 const seen = new Set();
                 const out = [];
+                const isNoise = (s) => !s || /^(selected,|are these results helpful|your feedback helps|verified|promoted|easy apply|viewed|applied|actively reviewing|be an early applicant|saved|\\d+ (?:hour|day|minute|week|month)s? ago|within the past|\\d+ school alumni|\\d+ connection)/i.test(s);
                 const addJob = (id, title, company, location, easy) => {
                     if (!id || !/^\\d{8,12}$/.test(id) || seen.has(id)) return;
+                    const cleanTitle = (title || '').replace(/^Selected,\\s*/i, '').replace(/\\s*\\(Verified job\\)\\s*/gi, '').trim().split('\\n')[0].slice(0, 140);
+                    if (isNoise(cleanTitle)) return;
                     seen.add(id);
                     out.push({
                         id,
-                        title: (title || '').trim().split('\\n')[0].slice(0, 140),
+                        title: cleanTitle,
                         company: (company || '').trim().split('\\n')[0].slice(0, 100),
                         location: (location || '').trim().split('\\n')[0].slice(0, 100),
                         easy: Boolean(easy),
@@ -353,45 +371,59 @@ def extract_jobs(page) -> list[dict]:
                     });
                 };
 
-                // 1. Links: /jobs/view/<id> AND new SPA ?currentJobId=<id>
-                const links = document.querySelectorAll("a[href*='/jobs/view/'], a[href*='currentJobId=']");
-                for (const a of links) {
-                    const href = a.getAttribute('href') || '';
-                    const m = href.match(/\\/jobs\\/view\\/(\\d{8,12})/) || href.match(/currentJobId=(\\d{8,12})/);
-                    if (!m) continue;
-                    const id = m[1];
-                    const card = a.closest('li, [role="listitem"], .job-card-container, .base-card, [data-job-id], [data-occludable-job-id]') || a.parentElement?.parentElement || a.parentElement;
-                    const lines = ((card ? card.innerText : a.innerText) || '')
-                        .split('\\n').map(s => s.trim())
-                        .filter(s => s && !/^(verified|promoted|easy apply|viewed|applied|actively reviewing|be an early applicant|saved|\\d+ (?:hour|day|minute|week|month)s? ago|within the past)/i.test(s));
-                    const titleEl = card ? card.querySelector('.job-card-list__title--link, .base-search-card__title, h3, strong') : null;
-                    const compEl = card ? card.querySelector('.artdeco-entity-lockup__subtitle, .job-card-container__primary-description, .base-search-card__subtitle, h4') : null;
-                    const locEl = card ? card.querySelector('.job-card-container__metadata-wrapper, .job-search-card__location') : null;
-                    const cardText = (card ? card.innerText : '') || '';
-                    const title = (titleEl ? titleEl.innerText : '') || (a.innerText || '').trim().split('\\n')[0] || lines[0] || '';
-                    const company = (compEl ? compEl.innerText : '') || (lines.length > 1 ? lines[1] : '');
-                    const location = (locEl ? locEl.innerText : '') || (lines.length > 2 ? lines[2] : '');
-                    addJob(id, title, company, location, /easy apply/i.test(cardText) || true);
-                }
-
-                // 2. Classic data-job-id / data-occludable-job-id cards
-                for (const el of document.querySelectorAll('[data-occludable-job-id], [data-job-id]')) {
-                    const id = (el.getAttribute('data-occludable-job-id') || el.getAttribute('data-job-id') || '').trim();
+                // 1. Primary (2026 LinkedIn SDUI SPA): componentkey="job-card-component-ref-<id>"
+                for (const el of document.querySelectorAll('[componentkey^="job-card-component-ref-"]')) {
+                    const ck = el.getAttribute('componentkey') || '';
+                    const id = ck.replace('job-card-component-ref-', '').trim();
                     const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-                    addJob(id, lines[0] || '', lines[1] || '', lines[2] || '', true);
+                    // Typical card lines: [aria title, visible title, company, location, meta...]
+                    let title = '';
+                    let company = '';
+                    let location = '';
+                    if (lines.length >= 2) {
+                        const t0 = lines[0].replace(/^Selected,\\s*/i, '').replace(/\\s*\\(Verified job\\)\\s*/gi, '').trim();
+                        const t1 = lines[1].replace(/^Selected,\\s*/i, '').replace(/\\s*\\(Verified job\\)\\s*/gi, '').trim();
+                        if (t0 === t1 || t0.includes(t1)) {
+                            title = t1;
+                            company = lines[2] || '';
+                            location = lines[3] || '';
+                        } else {
+                            title = t0;
+                            company = lines[1] || '';
+                            location = lines[2] || '';
+                        }
+                    } else if (lines.length === 1) {
+                        title = lines[0];
+                    }
+                    addJob(id, title, company, location, true);
                 }
 
-                // 3. Fallback: scan current page HTML for embedded jobPosting IDs (new SDUI React pages)
-                if (out.length < 5) {
-                    const html = document.documentElement.innerHTML || '';
-                    const idMatches = [
-                        ...html.matchAll(/currentJobId=(\\d{9,11})/g),
-                        ...html.matchAll(/urn:li:(?:fsd_)?jobPosting:(\\d{9,11})/g),
-                        ...html.matchAll(/\\/jobs\\/view\\/(\\d{9,11})/g),
-                    ];
-                    for (const m of idMatches) {
-                        addJob(m[1], '', '', '', true);
-                        if (out.length >= 40) break;
+                // 2. Classic links: /jobs/view/<id> AND ?currentJobId=<id>
+                if (out.length < 3) {
+                    const links = document.querySelectorAll("a[href*='/jobs/view/'], a[href*='currentJobId=']");
+                    for (const a of links) {
+                        const href = a.getAttribute('href') || '';
+                        const m = href.match(/\\/jobs\\/view\\/(\\d{8,12})/) || href.match(/currentJobId=(\\d{8,12})/);
+                        if (!m) continue;
+                        const id = m[1];
+                        const card = a.closest('li, [role="listitem"], .job-card-container, .base-card, [data-job-id], [data-occludable-job-id]') || a.parentElement?.parentElement || a.parentElement;
+                        const lines = ((card ? card.innerText : a.innerText) || '').split('\\n').map(s => s.trim()).filter(s => !isNoise(s));
+                        const titleEl = card ? card.querySelector('.job-card-list__title--link, .base-search-card__title, h3, strong') : null;
+                        const compEl = card ? card.querySelector('.artdeco-entity-lockup__subtitle, .job-card-container__primary-description, .base-search-card__subtitle, h4') : null;
+                        const locEl = card ? card.querySelector('.job-card-container__metadata-wrapper, .job-search-card__location') : null;
+                        const title = (titleEl ? titleEl.innerText : '') || (a.innerText || '').trim().split('\\n')[0] || lines[0] || '';
+                        const company = (compEl ? compEl.innerText : '') || (lines.length > 1 ? lines[1] : '');
+                        const location = (locEl ? locEl.innerText : '') || (lines.length > 2 ? lines[2] : '');
+                        addJob(id, title, company, location, true);
+                    }
+                }
+
+                // 3. Classic data-job-id / data-occludable-job-id cards
+                if (out.length < 3) {
+                    for (const el of document.querySelectorAll('[data-occludable-job-id], [data-job-id]')) {
+                        const id = (el.getAttribute('data-occludable-job-id') || el.getAttribute('data-job-id') || '').trim();
+                        const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                        addJob(id, lines[0] || '', lines[1] || '', lines[2] || '', true);
                     }
                 }
                 return out;
@@ -487,11 +519,19 @@ def browser_search(headed: bool = False, max_queries: int = 8,
             for keywords, location in search_list:
                 if len(all_jobs) >= max_target_jobs:
                     break
-                url = (
-                    "https://www.linkedin.com/jobs/search/?"
-                    f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
-                    "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD&start=0"
-                )
+                geo_id = GEO_IDS.get(location.lower().strip(), "")
+                if geo_id:
+                    url = (
+                        "https://www.linkedin.com/jobs/search-results/?"
+                        f"keywords={quote_plus(keywords)}&geoId={geo_id}"
+                        "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
+                    )
+                else:
+                    url = (
+                        "https://www.linkedin.com/jobs/search-results/?"
+                        f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
+                        "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
+                    )
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=35_000)
                     time.sleep(5.0)
