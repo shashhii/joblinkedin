@@ -197,7 +197,13 @@ EXCLUDE_KEYWORDS = [
     "sales", "operations", "customer support", "bali",
 ]
 
-PREFERRED_LOCATIONS = ["mysore", "bengaluru", "bangalore", "remote", "india"]
+PREFERRED_LOCATIONS = ["mysore", "bengaluru", "bangalore", "remote", "work from home"]
+
+
+def is_allowed_location(location: str) -> bool:
+    """Strictly allow ONLY Mysore, Bengaluru/Bangalore, or Remote roles."""
+    loc = (location or "").lower()
+    return any(k in loc for k in ("mysore", "mysuru", "bengaluru", "bangalore", "remote", "work from home"))
 
 
 def log(msg: str) -> None:
@@ -414,6 +420,8 @@ def parse_candidates(applied: set[str], tried: set[str]) -> list[dict]:
         if easy != "EASY":
             continue
         if job_id in applied or job_id in tried:
+            continue
+        if not is_allowed_location(location):
             continue
         if not is_relevant(title):
             continue

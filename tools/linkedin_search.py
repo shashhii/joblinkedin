@@ -52,7 +52,7 @@ BROWSER_ARGS = [
     "--disable-sync",
 ]
 
-# (keywords, location) — broad search across India's top tech hubs and remote.
+# (keywords, location) — strictly Mysore, Bengaluru, or Remote (India-wide f_WT=2).
 SEARCHES = [
     # Bengaluru Hub
     ("software engineer", "Bengaluru"),
@@ -75,63 +75,34 @@ SEARCHES = [
     ("flutter developer", "Bengaluru"),
     ("software engineer intern", "Bengaluru"),
     ("fresher software developer", "Bengaluru"),
-    # Mysore & Karnataka Hubs
+    # Mysore Hub
     ("software developer", "Mysore"),
     ("software engineer", "Mysore"),
     ("python developer", "Mysore"),
     ("intern software", "Mysore"),
-    # Hyderabad Hub
-    ("software engineer", "Hyderabad"),
-    ("full stack developer", "Hyderabad"),
-    ("python developer", "Hyderabad"),
-    ("java developer", "Hyderabad"),
-    ("react developer", "Hyderabad"),
-    ("data engineer", "Hyderabad"),
-    ("AI engineer", "Hyderabad"),
-    # Pune Hub
-    ("software developer", "Pune"),
-    ("python developer", "Pune"),
-    ("full stack developer", "Pune"),
-    ("react developer", "Pune"),
-    ("java developer", "Pune"),
-    # Chennai Hub
-    ("software engineer", "Chennai"),
-    ("python developer", "Chennai"),
-    ("full stack developer", "Chennai"),
-    # Delhi NCR / Noida / Gurgaon
-    ("software developer", "Noida"),
-    ("software engineer", "Gurugram"),
-    ("python developer", "Noida"),
-    ("full stack developer", "Gurugram"),
-    # Mumbai Hub
-    ("software engineer", "Mumbai"),
-    ("full stack developer", "Mumbai"),
-    # Remote / India-wide
-    ("AI engineer", "India"),
-    ("prompt engineer", "India"),
-    ("gen ai engineer", "India"),
-    ("frontend developer", "India"),
-    ("react developer", "India"),
-    ("backend developer", "India"),
-    ("full stack developer", "India"),
-    ("python developer", "India"),
-    ("django developer", "India"),
-    ("fastapi developer", "India"),
-    ("node.js developer", "India"),
-    ("golang developer", "India"),
-    ("dotnet developer", "India"),
-    ("qa engineer", "India"),
-    ("software engineer", "India"),
-    ("data analyst", "India"),
-    ("data engineer", "India"),
-    ("web developer", "India"),
-    ("flutter developer", "India"),
-    ("intern software", "India"),
-    ("graduate engineer trainee", "India"),
-    ("associate software engineer", "India"),
-    ("junior developer", "India"),
-    ("fresher python developer", "India"),
-    ("junior software engineer", "India"),
+    # Remote only across India (f_WT=2 applied automatically when location == "Remote")
+    ("AI engineer", "Remote"),
+    ("gen ai engineer", "Remote"),
+    ("frontend developer", "Remote"),
+    ("react developer", "Remote"),
+    ("backend developer", "Remote"),
+    ("full stack developer", "Remote"),
+    ("python developer", "Remote"),
+    ("django developer", "Remote"),
+    ("fastapi developer", "Remote"),
+    ("node.js developer", "Remote"),
+    ("qa engineer", "Remote"),
+    ("software engineer", "Remote"),
+    ("data analyst", "Remote"),
+    ("data engineer", "Remote"),
+    ("web developer", "Remote"),
+    ("flutter developer", "Remote"),
+    ("intern software", "Remote"),
+    ("graduate engineer trainee", "Remote"),
+    ("associate software engineer", "Remote"),
+    ("junior developer", "Remote"),
+    ("fresher python developer", "Remote"),
+    ("junior software engineer", "Remote"),
 ]
 
 
@@ -519,19 +490,26 @@ def browser_search(headed: bool = False, max_queries: int = 8,
             for keywords, location in search_list:
                 if len(all_jobs) >= max_target_jobs:
                     break
-                geo_id = GEO_IDS.get(location.lower().strip(), "")
-                if geo_id:
+                if location.lower().strip() == "remote":
                     url = (
                         "https://www.linkedin.com/jobs/search-results/?"
-                        f"keywords={quote_plus(keywords)}&geoId={geo_id}"
-                        "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
+                        f"keywords={quote_plus(keywords)}&geoId=102713980"
+                        "&f_WT=2&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
                     )
                 else:
-                    url = (
-                        "https://www.linkedin.com/jobs/search-results/?"
-                        f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
-                        "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
-                    )
+                    geo_id = GEO_IDS.get(location.lower().strip(), "")
+                    if geo_id:
+                        url = (
+                            "https://www.linkedin.com/jobs/search-results/?"
+                            f"keywords={quote_plus(keywords)}&geoId={geo_id}"
+                            "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
+                        )
+                    else:
+                        url = (
+                            "https://www.linkedin.com/jobs/search-results/?"
+                            f"keywords={quote_plus(keywords)}&location={quote_plus(location)}"
+                            "&f_AL=true&f_E=1%2C2%2C3&f_TPR=r604800&sortBy=DD"
+                        )
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=35_000)
                     time.sleep(5.0)

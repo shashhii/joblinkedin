@@ -677,11 +677,20 @@ def apply_instahyre(max_jobs: int = 5, headless: bool = True) -> int:
     return submitted
 
 
+def _is_allowed_location(loc: str) -> bool:
+    """Strictly keep only Mysore, Bengaluru/Bangalore, or Remote roles."""
+    s = (loc or "").lower()
+    return any(k in s for k in ("mysore", "mysuru", "bengaluru", "bangalore", "remote", "work from home", "anywhere"))
+
+
 def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
     if not has_any_session_source("cutshort"):
         log("Cutshort: no saved session or credentials yet -> add tools/.platforms.env or run --login cutshort")
         return 0
-    jobs = [j for j in load_queue("Cutshort") if j["id"] not in load_applied()][:max_jobs]
+    jobs = [
+        j for j in load_queue("Cutshort")
+        if j["id"] not in load_applied() and _is_allowed_location(j.get("location", ""))
+    ][:max_jobs]
     if not jobs:
         log("Cutshort: no unapplied queued jobs")
         return 0
@@ -811,6 +820,9 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
 def _hirist_confirms_applied(page) -> str:
     """Return non-empty reason ONLY when Hirist explicitly confirms *this* application."""
     try:
+        cur_url = (page.url or "").lower()
+        if "/job/applied" in cur_url:
+            return f"url={cur_url}"
         body_low = (page.inner_text("body") or "").lower()
         for phrase in (
             "applied successfully",
@@ -952,7 +964,10 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
             log(f"Hirist loaded jobfeed: {page.url}")
             raw_links = page.evaluate(
                 """() => Array.from(document.querySelectorAll('a[href*="/j/"]')).slice(0, 20)
-                    .map(a => ({t: (a.innerText || '').trim(), h: a.href.split('?')[0]}))"""
+                    .map(a => {
+                        const card = a.closest('div[class*="job"], li, article') || a.parentElement?.parentElement || a.parentElement;
+                        return {t: (a.innerText || '').trim(), c: (card ? card.innerText : '').trim(), h: a.href.split('?')[0]};
+                    })"""
             )
             applied_set = load_applied()
             seen_urls: set[str] = set()
@@ -965,9 +980,12 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
                 seen_urls.add(h)
                 if not t or llm_filter.is_title_disqualified(t):
                     continue
-                # Only apply to fresher/junior/0-2 yr roles from feed text
-                full_t = (item.get("t") or "").lower()
-                if any(k in full_t for k in ("0 - ", "1 - 2", "junior", "intern", "fresher")):
+                # Only apply to fresher/junior/0-2 yr roles in Mysore, Bengaluru, or Remote
+                full_t = ((item.get("c") or "") + " " + (item.get("t") or "")).lower()
+                if (
+                    any(k in full_t for k in ("0 - ", "1 - 2", "junior", "intern", "fresher"))
+                    and _is_allowed_location(full_t)
+                ):
                     candidates.append((t[:70], h))
 
             for title, jurl in candidates[:max_jobs]:
