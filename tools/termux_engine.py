@@ -102,6 +102,41 @@ def cleanup_lingering_browsers() -> None:
         pass
 
 
+def cleanup_orphan_marathons() -> None:
+    """Ensure no orphaned linkedin_marathon.py survives from a previous cycle."""
+    if os.name == "nt":
+        return
+    try:
+        subprocess.run(
+            ["pkill", "-f", "tools/linkedin_marathon.py"],
+            capture_output=True, timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def _terminate_active_proc(timeout: int = 10) -> None:
+    """Terminate the active marathon process AND its entire process group."""
+    proc = _active_proc
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            if os.name != "nt":
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            pass
+    cleanup_orphan_marathons()
+
+
 def count_applied() -> int:
     if not APPLIED_FILE.exists():
         return 0
@@ -143,8 +178,7 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
             try:
                 if git_updater.check_and_apply_updates():
                     log("Remote hotfix pulled from GitHub; restarting marathon on next cycle")
-                    if _active_proc and _active_proc.poll() is None:
-                        _active_proc.terminate()
+                    _terminate_active_proc(timeout=10)
             except Exception as exc:
                 log(f"git_updater check error: {exc}")
             _shutdown_event.wait(poll_interval)
@@ -153,7 +187,14 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
     t.start()
 
 
-def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
+def _linkedin_paused() -> bool:
+    try:
+        return STATUS_FILE.exists() and "SESSION EXPIRED" in STATUS_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _start_multi_platform_refresh_thread(interval_s: int = 2 * 3600) -> None:
     """Periodically refresh queue + tailored PDFs AND apply on Cutshort/Hirist."""
     if os.environ.get("DISABLE_MULTI_REFRESH", "").strip() == "1":
         return
@@ -178,22 +219,25 @@ def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
                     for plat in ("cutshort", "hirist"):
                         if _shutdown_event.is_set():
                             break
-                        log(f"Running multi-platform auto-apply ({plat}, --max 3)...")
+                        log(f"Running multi-platform auto-apply ({plat}, --max 5)...")
                         proc = subprocess.run(
-                            [sys.executable, str(apply_script), "--apply", plat, "--max", "3"],
+                            [sys.executable, str(apply_script), "--apply", plat, "--max", "5"],
                             cwd=str(PROJECT_ROOT),
-                            timeout=300,
+                            timeout=360,
                             capture_output=True,
                             text=True,
                             encoding="utf-8",
                             errors="replace",
                         )
                         for ln in (proc.stdout or "").splitlines():
-                            if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower():
+                            if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower() or "synced" in ln.lower():
                                 log(ln)
             except Exception as exc:
                 log(f"multi-platform cycle error: {exc.__class__.__name__}")
-            _shutdown_event.wait(interval_s)
+            # Run more frequently (30m) while LinkedIn waits on a fresh li_at
+            wait_s = 1800 if _linkedin_paused() else interval_s
+            log(f"Next multi-platform cycle in {wait_s // 60} min")
+            _shutdown_event.wait(wait_s)
 
     t = threading.Thread(target=_worker, name="multi-refresh", daemon=True)
     t.start()
@@ -202,15 +246,7 @@ def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
 def _handle_signal(signum, _frame) -> None:
     log(f"Received signal {signum}; shutting down gracefully...")
     _shutdown_event.set()
-    if _active_proc and _active_proc.poll() is None:
-        try:
-            _active_proc.terminate()
-            _active_proc.wait(timeout=15)
-        except Exception:
-            try:
-                _active_proc.kill()
-            except Exception:
-                pass
+    _terminate_active_proc(timeout=15)
 
 
 def find_chromium() -> str | None:
@@ -416,7 +452,7 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
 
     acquire_termux_wake_lock()
     _start_git_updater_thread(poll_interval=300)
-    _start_multi_platform_refresh_thread(interval_s=6 * 3600)
+    _start_multi_platform_refresh_thread(interval_s=2 * 3600)
 
     restarts = 0
     consecutive_fast_crashes = 0
@@ -425,7 +461,8 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
     try:
         while not _shutdown_event.is_set():
             try:
-                # 1. Cleanup stale locks & orphaned browsers
+                # 1. Cleanup stale locks, orphaned marathons & orphaned browsers
+                cleanup_orphan_marathons()
                 lock_file = HERE / ".marathon.lock"
                 if lock_file.exists():
                     try:
@@ -437,14 +474,17 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
                 # 2. Update Health Status
                 write_health(restarts, "running", 0)
 
-                # 3. Launch Marathon Process
+                # 3. Launch Marathon Process (own process group so kill cleans children)
                 start_time = time.time()
                 log(f"[Cycle {restarts + 1}] Launching marathon process...")
 
                 cmd = [sys.executable, str(marathon_script), "--target", str(target)]
                 if extra_args:
                     cmd.extend(extra_args)
-                _active_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+                popen_kwargs: dict = {"cwd": str(PROJECT_ROOT)}
+                if os.name != "nt":
+                    popen_kwargs["start_new_session"] = True
+                _active_proc = subprocess.Popen(cmd, **popen_kwargs)
                 exit_code = _active_proc.wait()
 
                 duration = time.time() - start_time

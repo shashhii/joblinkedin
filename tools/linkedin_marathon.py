@@ -647,6 +647,7 @@ def main() -> int:
     # Render has no persistent disk: restore the LinkedIn session from R2 so
     # a fresh container can pick up where the last one left off.
     r2_restore()
+    just_restored = True
 
     try:
         while True:
@@ -659,7 +660,9 @@ def main() -> int:
             # Pre-flight session check: if li_at is revoked on LinkedIn's servers,
             # don't burn searches or batches — wait cleanly for a fresh R2 session.
             if not linkedin_session_alive():
-                r2_restore()
+                if not just_restored:
+                    r2_restore()
+                just_restored = False
                 if not linkedin_session_alive():
                     write_status(applied_count, target,
                                  "SESSION EXPIRED - upload fresh li_at to R2 (import_cookie.py)")
@@ -667,6 +670,7 @@ def main() -> int:
                         f"re-checking R2 in {SESSION_EXPIRED_COOLDOWN // 60} min")
                     time.sleep(SESSION_EXPIRED_COOLDOWN)
                     continue
+            just_restored = False
 
             # Perform initial search if results file does not exist, or hourly refresh if outdated.
             if not RESULTS_FILE.exists() or results_age_seconds() >= REFRESH_SECONDS:

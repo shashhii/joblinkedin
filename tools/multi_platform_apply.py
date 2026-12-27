@@ -842,7 +842,8 @@ def _fill_hirist_screening(page) -> bool:
                     ans = "Yes"
             ta.click(timeout=1500)
             ta.fill(str(ans))
-            log(f"Hirist answered textarea[{i}]: {q_text.splitlines()[0][:50]!r} -> {str(ans)[:40]}")
+            q_short = " ".join(q_text.split())[:60]
+            log(f"Hirist answered textarea[{i}]: {q_short!r} -> {str(ans)[:40]}")
         except Exception as exc:
             log(f"Hirist textarea[{i}] error: {exc.__class__.__name__}")
 

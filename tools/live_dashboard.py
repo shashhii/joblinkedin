@@ -209,14 +209,15 @@ def render(baseline_total: int | None = None) -> str:
 
     lines = [
         "=" * w,
-        f" JOB AUTOMATION LIVE [{badge}]  {time.strftime('%H:%M:%S')}"[:w] if compact else f" JOB AUTOMATION LIVE  [{badge}]",
+        f" JOB LIVE [{badge}] {time.strftime('%H:%M')}"[:w] if compact else f" JOB AUTOMATION LIVE  [{badge}]",
     ]
     if not compact:
         lines.append(f" Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    mp_compact = ",".join(f"{k[:2]}:{v}" for k, v in sorted(mp_parts.items())) or "0"
     lines += [
         "=" * w,
         f" TOTAL APPLIED : {total}{delta_txt}"[:w],
-        f"  LI:{li_count} (today:{today}) | MP:{mp_count} ({mp_summary})"[:w] if compact else f"   LinkedIn    : {li_count} (today: {today})",
+        f" LI:{li_count}(d:{today}) | MP:{mp_count} ({mp_compact})"[:w] if compact else f"   LinkedIn    : {li_count} (today: {today})",
     ]
     if not compact:
         lines.append(f"   Multi-Plat  : {mp_count} ({mp_summary})")
