@@ -173,41 +173,50 @@ def try_fill(page, selector: str, value: str, timeout_ms: int = 8000) -> bool:
 
 
 def try_fill_any(page, selectors: list[str], value: str, timeout_ms: int = 8000) -> bool:
-    per = max(800, timeout_ms // max(1, len(selectors)))
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=per):
-                loc.fill(value)
-                return True
-        except Exception:
-            continue
+    """Fill the first *visible* matching input across responsive duplicates."""
+    deadline = time.time() + max(1.0, timeout_ms / 1000.0)
+    while time.time() < deadline:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                n = min(loc.count(), 10)
+                for i in range(n):
+                    cand = loc.nth(i)
+                    if cand.is_visible(timeout=250):
+                        cand.click(timeout=1500)
+                        cand.fill(value, timeout=3000)
+                        return True
+            except Exception:
+                continue
+        time.sleep(0.4)
     return False
 
 
 def try_click_submit(page, timeout_ms: int = 5000) -> bool:
-    selectors = [
-        "button[type='submit']",
-        "input[type='submit']",
-        "button[data-litms-control-urn*='login-submit']",
-        "form button:has-text('Sign in')",
-        "button:has-text('Next')",
-    ]
-    for sel in selectors:
+    deadline = time.time() + max(1.0, timeout_ms / 1000.0)
+    while time.time() < deadline:
+        # 1. Standard submit buttons
+        for sel in ("button[type='submit']", "input[type='submit']", "button[data-litms-control-urn*='login-submit']"):
+            try:
+                loc = page.locator(sel)
+                for i in range(min(loc.count(), 6)):
+                    btn = loc.nth(i)
+                    if btn.is_visible(timeout=250):
+                        btn.click(timeout=2000)
+                        return True
+            except Exception:
+                continue
+        # 2. LinkedIn React login uses <button type="button">Sign in</button> (exact match skips 'Sign in with Apple')
         try:
-            btn = page.locator(sel).first
-            if btn.is_visible(timeout=max(800, timeout_ms // len(selectors))):
-                btn.click()
-                return True
+            loc = page.get_by_role("button", name="Sign in", exact=True)
+            for i in range(min(loc.count(), 6)):
+                btn = loc.nth(i)
+                if btn.is_visible(timeout=250):
+                    btn.click(timeout=2000)
+                    return True
         except Exception:
-            continue
-    try:
-        btn = page.get_by_role("button", name="Sign in", exact=True).first
-        if btn.is_visible(timeout=1500):
-            btn.click()
-            return True
-    except Exception:
-        pass
+            pass
+        time.sleep(0.3)
     return False
 
 
@@ -289,7 +298,8 @@ def main() -> int:
                 has_pw_same = False
                 for psel in pw_selectors:
                     try:
-                        if page.locator(psel).first.is_visible(timeout=300):
+                        ploc = page.locator(psel)
+                        if any(ploc.nth(i).is_visible(timeout=200) for i in range(min(ploc.count(), 6))):
                             has_pw_same = True
                             break
                     except Exception:
