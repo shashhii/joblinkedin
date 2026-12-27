@@ -334,34 +334,65 @@ def http_search(max_target_jobs: int = 160, pages_per_query: int = 2) -> dict[st
 
 
 def extract_jobs(page) -> list[dict]:
-    """Extract job cards from a live LinkedIn search results page (Playwright)."""
+    """Extract job cards from BOTH classic /jobs/search/ AND new /jobs/search-results/ SPA."""
     try:
         raw = page.evaluate(
             """() => {
                 const seen = new Set();
                 const out = [];
-                const links = document.querySelectorAll("a[href*='/jobs/view/']");
+                const addJob = (id, title, company, location, easy) => {
+                    if (!id || !/^\\d{8,12}$/.test(id) || seen.has(id)) return;
+                    seen.add(id);
+                    out.push({
+                        id,
+                        title: (title || '').trim().split('\\n')[0].slice(0, 140),
+                        company: (company || '').trim().split('\\n')[0].slice(0, 100),
+                        location: (location || '').trim().split('\\n')[0].slice(0, 100),
+                        easy: Boolean(easy),
+                        url: `https://www.linkedin.com/jobs/view/${id}/`,
+                    });
+                };
+
+                // 1. Links: /jobs/view/<id> AND new SPA ?currentJobId=<id>
+                const links = document.querySelectorAll("a[href*='/jobs/view/'], a[href*='currentJobId=']");
                 for (const a of links) {
                     const href = a.getAttribute('href') || '';
-                    const m = href.match(/\/jobs\/view\/(\d+)/);
+                    const m = href.match(/\\/jobs\\/view\\/(\\d{8,12})/) || href.match(/currentJobId=(\\d{8,12})/);
                     if (!m) continue;
                     const id = m[1];
-                    if (seen.has(id)) continue;
-                    seen.add(id);
-                    const card = a.closest('li, .job-card-container, .base-card, [data-job-id]') || a.parentElement;
+                    const card = a.closest('li, [role="listitem"], .job-card-container, .base-card, [data-job-id], [data-occludable-job-id]') || a.parentElement?.parentElement || a.parentElement;
+                    const lines = ((card ? card.innerText : a.innerText) || '')
+                        .split('\\n').map(s => s.trim())
+                        .filter(s => s && !/^(verified|promoted|easy apply|viewed|applied|actively reviewing|be an early applicant|saved|\\d+ (?:hour|day|minute|week|month)s? ago|within the past)/i.test(s));
                     const titleEl = card ? card.querySelector('.job-card-list__title--link, .base-search-card__title, h3, strong') : null;
                     const compEl = card ? card.querySelector('.artdeco-entity-lockup__subtitle, .job-card-container__primary-description, .base-search-card__subtitle, h4') : null;
                     const locEl = card ? card.querySelector('.job-card-container__metadata-wrapper, .job-search-card__location') : null;
                     const cardText = (card ? card.innerText : '') || '';
-                    const title = ((titleEl ? titleEl.innerText : a.innerText) || '').trim().split('\\n')[0];
-                    out.push({
-                        id,
-                        title: title.slice(0, 140),
-                        company: (compEl ? compEl.innerText : '').trim().split('\\n')[0].slice(0, 100),
-                        location: (locEl ? locEl.innerText : '').trim().split('\\n')[0].slice(0, 100),
-                        easy: /easy apply/i.test(cardText) || true,
-                        url: `https://www.linkedin.com/jobs/view/${id}/`,
-                    });
+                    const title = (titleEl ? titleEl.innerText : '') || (a.innerText || '').trim().split('\\n')[0] || lines[0] || '';
+                    const company = (compEl ? compEl.innerText : '') || (lines.length > 1 ? lines[1] : '');
+                    const location = (locEl ? locEl.innerText : '') || (lines.length > 2 ? lines[2] : '');
+                    addJob(id, title, company, location, /easy apply/i.test(cardText) || true);
+                }
+
+                // 2. Classic data-job-id / data-occludable-job-id cards
+                for (const el of document.querySelectorAll('[data-occludable-job-id], [data-job-id]')) {
+                    const id = (el.getAttribute('data-occludable-job-id') || el.getAttribute('data-job-id') || '').trim();
+                    const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                    addJob(id, lines[0] || '', lines[1] || '', lines[2] || '', true);
+                }
+
+                // 3. Fallback: scan current page HTML for embedded jobPosting IDs (new SDUI React pages)
+                if (out.length < 5) {
+                    const html = document.documentElement.innerHTML || '';
+                    const idMatches = [
+                        ...html.matchAll(/currentJobId=(\\d{9,11})/g),
+                        ...html.matchAll(/urn:li:(?:fsd_)?jobPosting:(\\d{9,11})/g),
+                        ...html.matchAll(/\\/jobs\\/view\\/(\\d{9,11})/g),
+                    ];
+                    for (const m of idMatches) {
+                        addJob(m[1], '', '', '', true);
+                        if (out.length >= 40) break;
+                    }
                 }
                 return out;
             }"""
@@ -420,7 +451,11 @@ def browser_search(headed: bool = False, max_queries: int = 8,
                 pass
     args = list(BROWSER_ARGS)
     if os.environ.get("TERMUX_PROOT", "") == "1":
-        args = [a for a in args if not a.startswith("--js-flags=--max-old-space-size=")]
+        args = [
+            a for a in args
+            if not a.startswith("--js-flags=--max-old-space-size=")
+            and not a.startswith("--disable-features=")
+        ]
     launch_kwargs = {
         "user_data_dir": str(PROFILE_DIR),
         "headless": not headed,
@@ -435,7 +470,7 @@ def browser_search(headed: bool = False, max_queries: int = 8,
     if exe:
         launch_kwargs["executable_path"] = exe
 
-    print(f"[search] falling back to browser search ({len(search_list)} queries)...", flush=True)
+    print(f"[search] authenticated browser search ({len(search_list)} queries)...", flush=True)
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(**launch_kwargs)
         try:
@@ -459,17 +494,38 @@ def browser_search(headed: bool = False, max_queries: int = 8,
                 )
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=35_000)
-                    time.sleep(3.5)
-                    for _ in range(3):
+                    time.sleep(5.0)
+                    # Scroll the actual job-list pane (not only the outer window)
+                    for _ in range(5):
                         try:
-                            page.mouse.wheel(0, 2500)
+                            page.evaluate(
+                                """() => {
+                                    const link = document.querySelector("a[href*='currentJobId='], a[href*='/jobs/view/']");
+                                    let n = link ? link.parentElement : null;
+                                    while (n && n !== document.body) {
+                                        if (n.scrollHeight > n.clientHeight + 80) {
+                                            n.scrollTop += 1600;
+                                            return true;
+                                        }
+                                        n = n.parentElement;
+                                    }
+                                    window.scrollBy(0, 1600);
+                                    return false;
+                                }"""
+                            )
                         except Exception:
                             break
-                        time.sleep(0.8)
+                        time.sleep(0.9)
                     extracted = extract_jobs(page)
                     added = 0
                     for j in extracted:
                         if j["id"] not in all_jobs:
+                            # If SDUI HTML fallback had no title, seed with search keyword
+                            # (linkedin_apply.py inspects the real title/company on load)
+                            if not j.get("title"):
+                                j["title"] = keywords.title()
+                            if not j.get("location"):
+                                j["location"] = location
                             j["easy"] = True  # search URL filtered by f_AL=true
                             all_jobs[j["id"]] = j
                             added += 1
