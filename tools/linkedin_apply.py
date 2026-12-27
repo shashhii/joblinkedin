@@ -805,28 +805,39 @@ def handle_screen_questions(page) -> bool:
         if target is None:
             continue
 
-        # Click the radio button or its label safely inside the modal (no string interpolation)
+        # Click the radio button OR its label safely inside the modal (never double-click both!)
         try:
             target_id = target.get("id", "")
+            fi_idx = group.get("fi", -1)
             page.evaluate(
                 """(args) => {
                     const modal = document.querySelector('.jobs-easy-apply-modal, div[role="dialog"], dialog') || document;
                     let clicked = false;
                     if (args.targetId) {
                         const el = document.getElementById(args.targetId);
+                        const lbl = modal.querySelector('label[for="' + CSS.escape(args.targetId) + '"]');
                         if (el && modal.contains(el)) {
-                            el.click();
-                            if (el.checked !== undefined) el.checked = true;
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            const isChecked = el.checked === true || el.getAttribute('aria-checked') === 'true';
+                            if (!isChecked) {
+                                if (lbl) {
+                                    lbl.click();
+                                } else {
+                                    el.click();
+                                }
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
+                            clicked = true;
+                        } else if (lbl) {
+                            lbl.click();
                             clicked = true;
                         }
-                        const lbl = modal.querySelector('label[for="' + CSS.escape(args.targetId) + '"]');
-                        if (lbl) { lbl.click(); clicked = true; }
                     }
                     if (!clicked && args.autoVal) {
+                        const fieldsets = modal.querySelectorAll("fieldset, [data-test-form-builder-radio-button-form-component], [role='radiogroup']");
+                        const scope = (args.fi >= 0 && args.fi < fieldsets.length) ? fieldsets[args.fi] : modal;
                         const needle = args.autoVal.toLowerCase();
-                        const candidates = Array.from(modal.querySelectorAll(
+                        const candidates = Array.from(scope.querySelectorAll(
                             'label, [role="radio"], input[type="radio"], [data-test-text-selectable-option]'
                         ));
                         const match = candidates.find(el => {
@@ -837,17 +848,42 @@ def handle_screen_questions(page) -> bool:
                             return txt.includes(needle);
                         });
                         if (match) {
-                            match.click();
-                            if (match.checked !== undefined) match.checked = true;
-                            match.dispatchEvent(new Event('change', { bubbles: true }));
+                            const isChecked = match.checked === true || match.getAttribute('aria-checked') === 'true';
+                            if (!isChecked) {
+                                match.click();
+                                match.dispatchEvent(new Event('input', { bubbles: true }));
+                                match.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
                         }
                     }
                 }""",
-                {"targetId": target_id, "autoVal": str(auto)},
+                {"targetId": target_id, "autoVal": str(auto), "fi": fi_idx},
             )
             log(f"auto-answered radio: {q_text.strip()[:60]!r} -> {auto}")
         except Exception as exc:
             log(f"radio click error: {exc}")
+
+    # Auto-check required consent / acknowledgement checkboxes inside the modal
+    try:
+        modal.evaluate(
+            """(root) => {
+                const cbs = root.querySelectorAll('input[type="checkbox"]');
+                for (const cb of cbs) {
+                    if (cb.checked || cb.disabled) continue;
+                    const wrap = cb.closest('.jobs-easy-apply-form-element, fieldset, label, div') || cb.parentElement;
+                    const txt = ((wrap && wrap.innerText) || cb.getAttribute('aria-label') || '').toLowerCase();
+                    if (/follow /.test(txt)) continue; // don't auto-follow companies
+                    if (/(i consent|i agree|i acknowledge|i certify|i confirm|terms|privacy|required|accept|declaration|understand)/.test(txt)) {
+                        const lbl = cb.id ? root.querySelector('label[for="' + CSS.escape(cb.id) + '"]') : null;
+                        if (lbl) lbl.click();
+                        else cb.click();
+                        cb.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                }
+            }"""
+        )
+    except Exception:
+        pass
 
     # Dropdown selects strictly INSIDE the Easy Apply modal (never touch page language switcher!).
     selects = modal.locator("select")
@@ -1256,6 +1292,7 @@ def main() -> int:
             page.set_default_navigation_timeout(45_000)
             try:
                 consecutive_failures = 0
+                consecutive_modal_fails = 0
                 for i, url in enumerate(urls):
                     log(f"=== job {i + 1}/{len(urls)}: {url}")
                     try:
@@ -1302,9 +1339,22 @@ def main() -> int:
                     # threshold; consecutive failures trigger a longer backoff.
                     if st.startswith("DONE"):
                         consecutive_failures = 0
-                        time.sleep(random.uniform(4, 8))
+                        consecutive_modal_fails = 0
+                        time.sleep(random.uniform(5, 10))
                     else:
                         consecutive_failures += 1
+                        if st == "FAILED:modal-did-not-render":
+                            consecutive_modal_fails += 1
+                            if consecutive_modal_fails >= 4:
+                                log("4 consecutive modal-did-not-render -> cooling down early (likely LinkedIn soft throttle)")
+                                results.append(f"{url} | RATE_LIMITED:modal-throttle")
+                                try:
+                                    BATCH_RESULTS_FILE.write_text("\n".join(results), encoding="utf-8")
+                                except OSError:
+                                    pass
+                                break
+                        else:
+                            consecutive_modal_fails = 0
                         if consecutive_failures >= 3:
                             backoff = min(25, 10 + consecutive_failures * 4)
                             log(f"backing off {backoff:.0f}s after "

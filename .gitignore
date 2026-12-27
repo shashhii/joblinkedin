@@ -13,6 +13,9 @@ tools/.daily_count.txt
 tools/.marathon_status.txt
 tools/.marathon_log.txt
 tools/.marathon.lock
+tools/.browser.lock
+tools/.multi_want_browser
+tools/.perm_skip_jobs.txt
 tools/.autopilot_results.txt
 tools/.search_results.txt
 tools/.batch_urls.txt

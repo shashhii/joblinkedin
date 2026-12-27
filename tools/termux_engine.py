@@ -188,6 +188,7 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
 
 
 BROWSER_LOCK = HERE / ".browser.lock"
+MULTI_WANT_LOCK = HERE / ".multi_want_browser"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -278,28 +279,39 @@ def _start_multi_platform_refresh_thread(interval_s: int = 3600) -> None:
                         capture_output=True,
                     )
                 if apply_script.exists() and os.environ.get("DISABLE_MULTI_APPLY", "").strip() != "1":
-                    for plat in ("cutshort", "hirist"):
-                        if _shutdown_event.is_set():
-                            break
-                        if not _acquire_browser_lock(max_wait_s=900):
-                            log(f"Skipping {plat}: browser busy with LinkedIn")
-                            continue
+                    # Signal LinkedIn marathon to yield cleanly after its current batch
+                    try:
+                        MULTI_WANT_LOCK.write_text(str(os.getpid()), encoding="utf-8")
+                    except OSError:
+                        pass
+                    try:
+                        for plat in ("cutshort", "hirist"):
+                            if _shutdown_event.is_set():
+                                break
+                            if not _acquire_browser_lock(max_wait_s=900):
+                                log(f"Skipping {plat}: browser busy with LinkedIn")
+                                continue
+                            try:
+                                log(f"Running multi-platform auto-apply ({plat}, --max 5)...")
+                                proc = subprocess.run(
+                                    [sys.executable, str(apply_script), "--apply", plat, "--max", "5"],
+                                    cwd=str(PROJECT_ROOT),
+                                    timeout=360,
+                                    capture_output=True,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                )
+                                for ln in (proc.stdout or "").splitlines():
+                                    if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower() or "synced" in ln.lower():
+                                        log(ln)
+                            finally:
+                                _release_browser_lock()
+                    finally:
                         try:
-                            log(f"Running multi-platform auto-apply ({plat}, --max 5)...")
-                            proc = subprocess.run(
-                                [sys.executable, str(apply_script), "--apply", plat, "--max", "5"],
-                                cwd=str(PROJECT_ROOT),
-                                timeout=360,
-                                capture_output=True,
-                                text=True,
-                                encoding="utf-8",
-                                errors="replace",
-                            )
-                            for ln in (proc.stdout or "").splitlines():
-                                if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower() or "synced" in ln.lower():
-                                    log(ln)
-                        finally:
-                            _release_browser_lock()
+                            MULTI_WANT_LOCK.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             except Exception as exc:
                 log(f"multi-platform cycle error: {exc.__class__.__name__}")
             # Run every 30m while LinkedIn waits on a fresh li_at, else every 1h
@@ -520,7 +532,14 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
 
     acquire_termux_wake_lock()
     _start_git_updater_thread(poll_interval=300)
-    _start_multi_platform_refresh_thread(interval_s=2 * 3600)
+    _start_multi_platform_refresh_thread(interval_s=3600)
+
+    def _heartbeat_loop() -> None:
+        while not _shutdown_event.is_set():
+            write_health(restarts, "running", 0)
+            _shutdown_event.wait(60)
+
+    threading.Thread(target=_heartbeat_loop, name="health-heartbeat", daemon=True).start()
 
     restarts = 0
     consecutive_fast_crashes = 0
@@ -531,7 +550,7 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
             try:
                 # 1. Cleanup stale locks, orphaned marathons & orphaned browsers
                 cleanup_orphan_marathons()
-                for stale_name in (".marathon.lock", ".browser.lock"):
+                for stale_name in (".marathon.lock", ".browser.lock", ".multi_want_browser"):
                     lf = HERE / stale_name
                     if lf.exists():
                         try:

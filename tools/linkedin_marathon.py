@@ -90,6 +90,8 @@ except Exception:
 RESULTS_FILE = HERE / ".search_results.txt"
 APPLIED_FILE = HERE / ".applied_jobs.txt"
 TRIED_FILE = HERE / ".tried_jobs.txt"
+PERM_SKIP_FILE = HERE / ".perm_skip_jobs.txt"
+MULTI_WANT_LOCK = HERE / ".multi_want_browser"
 STATUS_FILE = HERE / ".marathon_status.txt"
 MARATHON_LOG = HERE / ".marathon_log.txt"
 RESULTS_LOG = HERE / ".autopilot_results.txt"
@@ -102,7 +104,15 @@ BROWSER_LOCK = HERE / ".browser.lock"
 
 
 def _wait_and_acquire_browser_lock(max_wait_s: int = 420) -> bool:
-    """Serialize Chromium across LinkedIn + multi-platform so Termux never OOMs."""
+    """Serialize Chromium across LinkedIn + multi-platform so Termux never OOMs.
+
+    Also yields politely when multi-platform sets .multi_want_browser so
+    Cutshort/Hirist never starve behind nonstop LinkedIn batches.
+    """
+    # Wait briefly if multi-platform requested its turn (up to 6 min)
+    yield_deadline = time.time() + 360
+    while MULTI_WANT_LOCK.exists() and time.time() < yield_deadline:
+        time.sleep(5)
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
         busy = False
@@ -723,7 +733,7 @@ def main() -> int:
                     _release_browser_lock()
 
             applied = load_ids(APPLIED_FILE)
-            tried = load_ids(TRIED_FILE)
+            tried = load_ids(TRIED_FILE) | load_ids(PERM_SKIP_FILE)
             candidates = parse_candidates(applied, tried)
             log(f"{len(candidates)} fresh candidates (applied so far: {len(applied)}/{target})")
             if candidates:
@@ -788,14 +798,25 @@ def main() -> int:
                 time.sleep(SESSION_EXPIRED_COOLDOWN)
                 continue
 
+            # Soft-throttle detected (4 consecutive modal-did-not-render): cool down
+            # 15 min so LinkedIn resets while Cutshort/Hirist get a clean turn!
+            rate_limited = any(st == "RATE_LIMITED:modal-throttle" for st in statuses.values())
+
             submitted_now = 0
             history = [f"\n=== marathon {time.strftime('%Y-%m-%d %H:%M:%S')} ==="]
             for c in batch:
                 st = statuses.get(c["url"], "UNKNOWN")
+                if st == "UNKNOWN":
+                    continue  # don't burn unattempted jobs when batch stopped early
                 mark_id(TRIED_FILE, c["id"])
+                if st.startswith("FAILED:stuck-on-"):
+                    # Don't re-hammer jobs that already failed required form validation
+                    mark_id(PERM_SKIP_FILE, c["id"])
                 if st.startswith("DONE"):
+                    was_new = c["id"] not in applied
                     mark_id(APPLIED_FILE, c["id"])
-                    submitted_now += 1
+                    if was_new:
+                        submitted_now += 1
                 log(f"  {c['title']} @ {c['company']} -> {st}")
                 history.append(
                     f"{c['id']} | {c['title']} | {c['company']} | {c['location']} | {st}"
@@ -817,9 +838,14 @@ def main() -> int:
             if total >= target:
                 log(f"TARGET REACHED: {total}/{target} applications submitted")
                 break
+            if rate_limited:
+                write_status(total, target, "cooling down 15 min (LinkedIn modal throttle)")
+                log("LinkedIn soft-throttle detected -> cooling down 15 min so account recovers cleanly")
+                time.sleep(900)
+                continue
 
-            # Polite pause with jitter before the next batch.
-            pause = INTER_BATCH_PAUSE + random.uniform(0, 20)
+            # Polite pause with jitter before the next batch (lets Cutshort/Hirist run if waiting).
+            pause = INTER_BATCH_PAUSE + random.uniform(15, 35)
             time.sleep(pause)
     except KeyboardInterrupt:
         log(f"marathon stopped by user at {count_applied()}/{target}")
