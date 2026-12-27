@@ -602,6 +602,35 @@ def ai_monitor_report(target: int = 1000) -> None:
         log(f"ai monitor error: {exc.__class__.__name__}")
 
 
+def linkedin_session_alive() -> bool:
+    """Fast 1-request pre-flight check so marathon never wastes batches on a revoked li_at."""
+    cookie_file = HERE / ".session" / "cookies.json"
+    if not cookie_file.exists():
+        return False
+    try:
+        import json as _json
+        import requests
+        cookies = _json.loads(cookie_file.read_text(encoding="utf-8"))
+        li_at = [c.get("value") for c in cookies if c.get("name") == "li_at" and c.get("value")]
+        if not li_at:
+            return False
+        r = requests.get(
+            "https://www.linkedin.com/feed/",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+            cookies={"li_at": li_at[0]},
+            timeout=12,
+            allow_redirects=False,
+        )
+        sc = r.headers.get("set-cookie", "").lower()
+        loc = (r.headers.get("location") or "").lower()
+        if "li_at=delete" in sc or ("li_at=" in sc and r.status_code == 302) or "/login" in loc or "authwall" in loc:
+            return False
+        return r.status_code == 200
+    except Exception:
+        # Network glitch -> don't falsely treat as revoked
+        return True
+
+
 def main() -> int:
     target = TARGET_DEFAULT
     if "--target" in sys.argv:
@@ -626,6 +655,18 @@ def main() -> int:
                 log(f"TARGET REACHED: {applied_count}/{target} applications submitted")
                 write_status(applied_count, target, "target reached")
                 break
+
+            # Pre-flight session check: if li_at is revoked on LinkedIn's servers,
+            # don't burn searches or batches — wait cleanly for a fresh R2 session.
+            if not linkedin_session_alive():
+                r2_restore()
+                if not linkedin_session_alive():
+                    write_status(applied_count, target,
+                                 "SESSION EXPIRED - upload fresh li_at to R2 (import_cookie.py)")
+                    log(f"SESSION EXPIRED (pre-flight check): li_at revoked; "
+                        f"re-checking R2 in {SESSION_EXPIRED_COOLDOWN // 60} min")
+                    time.sleep(SESSION_EXPIRED_COOLDOWN)
+                    continue
 
             # Perform initial search if results file does not exist, or hourly refresh if outdated.
             if not RESULTS_FILE.exists() or results_age_seconds() >= REFRESH_SECONDS:

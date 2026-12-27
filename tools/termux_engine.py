@@ -44,7 +44,12 @@ _active_proc: subprocess.Popen | None = None
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [engine] {msg}"
-    print(line, flush=True)
+    # Avoid duplicating lines into .engine.log when run_termux.sh --bg redirects stdout to it.
+    if sys.stdout.isatty():
+        print(line, flush=True)
+    else:
+        print(line, flush=True)
+        return
     try:
         with ENGINE_LOG.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -149,7 +154,7 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
 
 
 def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
-    """Periodically refresh Internshala/Cutshort/Instahyre queue + tailored PDFs."""
+    """Periodically refresh queue + tailored PDFs AND apply on Cutshort/Hirist."""
     if os.environ.get("DISABLE_MULTI_REFRESH", "").strip() == "1":
         return
 
@@ -157,20 +162,37 @@ def _start_multi_platform_refresh_thread(interval_s: int = 6 * 3600) -> None:
         # Wait 60s so LinkedIn marathon gets first crack at network/CPU
         if _shutdown_event.wait(60):
             return
-        script = HERE / "multi_platform.py"
-        if not script.exists():
-            return
+        scan_script = HERE / "multi_platform.py"
+        apply_script = HERE / "multi_platform_apply.py"
         while not _shutdown_event.is_set():
             try:
-                log("Refreshing multi-platform queue (Internshala/Cutshort/Instahyre)...")
-                subprocess.run(
-                    [sys.executable, str(script), "--limit", "10"],
-                    cwd=str(PROJECT_ROOT),
-                    timeout=300,
-                    capture_output=True,
-                )
+                if scan_script.exists():
+                    log("Refreshing multi-platform queue (Internshala/Cutshort/Instahyre)...")
+                    subprocess.run(
+                        [sys.executable, str(scan_script), "--limit", "10"],
+                        cwd=str(PROJECT_ROOT),
+                        timeout=300,
+                        capture_output=True,
+                    )
+                if apply_script.exists() and os.environ.get("DISABLE_MULTI_APPLY", "").strip() != "1":
+                    for plat in ("cutshort", "hirist"):
+                        if _shutdown_event.is_set():
+                            break
+                        log(f"Running multi-platform auto-apply ({plat}, --max 3)...")
+                        proc = subprocess.run(
+                            [sys.executable, str(apply_script), "--apply", plat, "--max", "3"],
+                            cwd=str(PROJECT_ROOT),
+                            timeout=300,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                        for ln in (proc.stdout or "").splitlines():
+                            if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower():
+                                log(ln)
             except Exception as exc:
-                log(f"multi-platform refresh error: {exc.__class__.__name__}")
+                log(f"multi-platform cycle error: {exc.__class__.__name__}")
             _shutdown_event.wait(interval_s)
 
     t = threading.Thread(target=_worker, name="multi-refresh", daemon=True)
@@ -302,11 +324,36 @@ def run_doctor() -> int:
             if li_at:
                 exp = li_at[0].get("expires", -1)
                 if exp > 0 and exp < time.time():
-                    print("[FAIL] LinkedIn cookie li_at is EXPIRED — re-run seed_session.py on PC")
+                    print("[FAIL] LinkedIn cookie li_at is EXPIRED — run `python tools/import_cookie.py`")
                     ok_all = False
                 else:
                     exp_s = time.strftime("%Y-%m-%d", time.localtime(exp)) if exp > 0 else "session"
-                    print(f"[OK]   LinkedIn cookies: {len(cookies)} loaded (li_at expires {exp_s})")
+                    # Live server check so doctor never falsely reports a revoked li_at as [OK]
+                    live_status = "unverified"
+                    try:
+                        import requests
+                        r = requests.get(
+                            "https://www.linkedin.com/feed/",
+                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+                            cookies={"li_at": li_at[0]["value"]},
+                            timeout=12,
+                            allow_redirects=False,
+                        )
+                        sc = r.headers.get("set-cookie", "").lower()
+                        loc = (r.headers.get("location") or "").lower()
+                        if "li_at=delete" in sc or ("li_at=" in sc and r.status_code == 302) or "/login" in loc or "authwall" in loc:
+                            live_status = "REVOKED"
+                        elif r.status_code == 200:
+                            live_status = "LIVE"
+                        else:
+                            live_status = f"HTTP {r.status_code}"
+                    except Exception:
+                        live_status = "offline"
+                    if live_status == "REVOKED":
+                        print(f"[FAIL] LinkedIn li_at is REVOKED on server ({len(cookies)} cookies, local exp {exp_s}) — refresh with `python tools/import_cookie.py`")
+                        ok_all = False
+                    else:
+                        print(f"[OK]   LinkedIn cookies: {len(cookies)} loaded (li_at expires {exp_s}, server={live_status})")
             else:
                 print("[FAIL] LinkedIn cookies.json missing li_at token")
                 ok_all = False
@@ -339,6 +386,10 @@ def show_status() -> int:
         print(STATUS_FILE.read_text(encoding="utf-8").strip())
     else:
         print("applied: (no status file yet)")
+    mp_applied = HERE / ".multi_platform_applied.txt"
+    if mp_applied.exists():
+        lines = [x.strip() for x in mp_applied.read_text(encoding="utf-8").splitlines() if x.strip()]
+        print(f"multi-platform applied: {len(lines)}")
     if DAILY_FILE.exists():
         print(f"today:   {DAILY_FILE.read_text(encoding='utf-8').strip()}")
     if HEALTH_FILE.exists():
