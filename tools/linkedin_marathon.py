@@ -674,6 +674,7 @@ def main() -> int:
 
             # Perform initial search if results file does not exist, or hourly refresh if outdated.
             if not RESULTS_FILE.exists() or results_age_seconds() >= REFRESH_SECONDS:
+                write_status(applied_count, target, "LIVE - searching fresh LinkedIn jobs...")
                 do_refresh(headed, "initial search" if not RESULTS_FILE.exists() else "hourly")
 
             applied = load_ids(APPLIED_FILE)
