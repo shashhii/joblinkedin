@@ -172,21 +172,42 @@ def try_fill(page, selector: str, value: str, timeout_ms: int = 8000) -> bool:
         return False
 
 
+def try_fill_any(page, selectors: list[str], value: str, timeout_ms: int = 8000) -> bool:
+    per = max(800, timeout_ms // max(1, len(selectors)))
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=per):
+                loc.fill(value)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def try_click_submit(page, timeout_ms: int = 5000) -> bool:
     selectors = [
         "button[type='submit']",
         "input[type='submit']",
-        "button:has-text('Sign in')",
+        "button[data-litms-control-urn*='login-submit']",
+        "form button:has-text('Sign in')",
         "button:has-text('Next')",
     ]
     for sel in selectors:
         try:
             btn = page.locator(sel).first
-            if btn.is_visible(timeout=timeout_ms):
+            if btn.is_visible(timeout=max(800, timeout_ms // len(selectors))):
                 btn.click()
                 return True
         except Exception:
             continue
+    try:
+        btn = page.get_by_role("button", name="Sign in", exact=True).first
+        if btn.is_visible(timeout=1500):
+            btn.click()
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -239,18 +260,40 @@ def main() -> int:
 
             # --- Step 1: email ---
             status("FILLING_EMAIL")
-            filled_email = try_fill(page, "#username", email)
+            email_selectors = [
+                "#username",
+                "input[name='session_key']",
+                "input[type='email']",
+                "input[autocomplete='username']",
+                "input[aria-label*='Email' i]",
+                "input[aria-label*='email' i]",
+                "form input[type='text']",
+            ]
+            pw_selectors = [
+                "#password",
+                "input[name='session_password']",
+                "input[type='password']",
+                "input[autocomplete='current-password']",
+            ]
+            filled_email = try_fill_any(page, email_selectors, email, timeout_ms=10000)
             if not filled_email:
-                # Some layouts use a different id
-                filled_email = try_fill(page, "input[name='session_key']", email)
+                try:
+                    loc = page.get_by_label("Email or phone").first
+                    loc.fill(email, timeout=3000)
+                    filled_email = True
+                except Exception:
+                    pass
             snap(page, "02-email-filled")
             if filled_email:
                 # Password may already be on the same page
                 has_pw_same = False
-                try:
-                    has_pw_same = page.locator("#password, input[name='session_password']").first.is_visible(timeout=500)
-                except Exception:
-                    pass
+                for psel in pw_selectors:
+                    try:
+                        if page.locator(psel).first.is_visible(timeout=300):
+                            has_pw_same = True
+                            break
+                    except Exception:
+                        continue
                 if not has_pw_same:
                     try_click_submit(page)
                     time.sleep(3)
@@ -258,11 +301,14 @@ def main() -> int:
 
             # --- Step 2: password (may be same page or next page) ---
             status("FILLING_PASSWORD")
-            filled_pw = try_fill(page, "#password", password, timeout_ms=15000)
+            filled_pw = try_fill_any(page, pw_selectors, password, timeout_ms=12000)
             if not filled_pw:
-                filled_pw = try_fill(
-                    page, "input[name='session_password']", password, timeout_ms=5000
-                )
+                try:
+                    loc = page.get_by_label("Password").first
+                    loc.fill(password, timeout=3000)
+                    filled_pw = True
+                except Exception:
+                    pass
             if not filled_pw:
                 # Maybe a challenge/captcha appeared instead
                 snap(page, "04-no-password-field")
@@ -275,7 +321,7 @@ def main() -> int:
                         if is_logged_in(page) or find_otp_input(page):
                             break
                         time.sleep(3)
-                    filled_pw = try_fill(page, "#password", password, timeout_ms=5000)
+                    filled_pw = try_fill_any(page, pw_selectors, password, timeout_ms=5000)
                 if not filled_pw:
                     status(f"FAILED:password-field-not-found:{page.url}")
                     return 5
