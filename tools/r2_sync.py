@@ -46,6 +46,70 @@ STATE_FILES = [
     ".multi_platform_applied.txt",
 ]
 
+# Append-only ID lists: union-merge local & remote so devices never clobber each other.
+MERGE_LINE_FILES = {
+    ".applied_jobs.txt",
+    ".tried_jobs.txt",
+    ".multi_platform_applied.txt",
+}
+
+
+def _merge_lines(local_text: str, remote_text: str) -> str:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in (local_text.splitlines() + remote_text.splitlines()):
+        line = raw.strip()
+        if line and line not in seen:
+            seen.add(line)
+            out.append(line)
+    return ("\n".join(out) + "\n") if out else ""
+
+
+def _merge_daily_count(local_text: str, remote_text: str) -> str:
+    def _parse(s: str) -> tuple[str, int]:
+        parts = s.strip().split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            return parts[0], int(parts[1])
+        return "", 0
+
+    ld, lc = _parse(local_text)
+    rd, rc = _parse(remote_text)
+    if ld > rd:
+        return f"{ld} {lc}\n"
+    if rd > ld:
+        return f"{rd} {rc}\n"
+    if ld:
+        return f"{ld} {max(lc, rc)}\n"
+    return remote_text or local_text
+
+
+def upload_state_file(name: str) -> bool:
+    """Safely push a single state file to R2 (union-merging ID lists first)."""
+    if not configured():
+        return False
+    p = HERE / name
+    if not p.exists():
+        return False
+    try:
+        local_text = p.read_text(encoding="utf-8", errors="replace")
+        remote_key = f"state/{name.lstrip('.')}"
+        if name in MERGE_LINE_FILES:
+            remote_text = _get_text(remote_key) or ""
+            merged = _merge_lines(local_text, remote_text)
+            if merged and merged != local_text:
+                p.write_text(merged, encoding="utf-8")
+            _put_text(remote_key, merged)
+        elif name == ".daily_count.txt":
+            remote_text = _get_text(remote_key) or ""
+            merged = _merge_daily_count(local_text, remote_text)
+            _put_text(remote_key, merged)
+        else:
+            _put_text(remote_key, local_text)
+        return True
+    except Exception as exc:
+        log(f"state upload failed ({name}): {exc.__class__.__name__}")
+        return False
+
 R2_PREFIX = "linkedin-marathon"
 
 
@@ -251,9 +315,7 @@ def upload_session() -> bool:
             log("skipping cookies.json upload: invalid JSON")
     uploaded += upload_all_platform_sessions()
     for name in STATE_FILES:
-        p = HERE / name
-        if p.exists():
-            _put_text(f"state/{name.lstrip('.')}", p.read_text(encoding="utf-8"))
+        if upload_state_file(name):
             uploaded += 1
     log(f"uploaded {uploaded} objects to R2")
     return uploaded > 0
@@ -277,12 +339,26 @@ def restore_session() -> bool:
     restored += restore_all_platform_sessions()
     for name in STATE_FILES:
         text = _get_text(f"state/{name.lstrip('.')}")
-        if text is not None:
-            try:
-                (HERE / name).write_text(text, encoding="utf-8")
-                restored += 1
-            except OSError:
-                pass
+        if text is None:
+            continue
+        p = HERE / name
+        try:
+            if name in MERGE_LINE_FILES:
+                local_text = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+                merged = _merge_lines(local_text, text)
+                p.write_text(merged, encoding="utf-8")
+            elif name == ".daily_count.txt":
+                local_text = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+                p.write_text(_merge_daily_count(local_text, text), encoding="utf-8")
+            elif name == ".autopilot_results.txt" and p.exists():
+                local_text = p.read_text(encoding="utf-8", errors="replace")
+                if len(text) >= len(local_text):
+                    p.write_text(text, encoding="utf-8")
+            else:
+                p.write_text(text, encoding="utf-8")
+            restored += 1
+        except OSError:
+            pass
     log(f"restored {restored} objects from R2")
     return restored > 0
 

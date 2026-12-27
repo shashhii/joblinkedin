@@ -34,12 +34,12 @@ ENGINE_LOG = HERE / ".engine.log"
 _TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
 
 
-def _width() -> int:
+def _dims() -> tuple[int, int]:
     try:
-        cols = shutil.get_terminal_size((48, 24)).columns
+        sz = shutil.get_terminal_size((48, 24))
+        return max(44, min(sz.columns, 76)), sz.lines
     except OSError:
-        cols = 48
-    return max(44, min(cols, 76))
+        return 48, 24
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -169,12 +169,27 @@ def _latest_activity(limit: int = 5, max_len: int = 44) -> list[str]:
             sort_ts = f"{ts}.{idx}" if ts else f"{mt:014.3f}.{idx}"
             candidates.append((sort_ts, mt, f"{label}: {short}"))
     candidates.sort(key=lambda x: (x[1], x[0]))
-    return [txt[:max_len] for _, _, txt in candidates[-limit:]]
+    # Deduplicate repeated messages across EN/MR/LI/MP logs, keeping newest
+    deduped: list[str] = []
+    seen_body: set[str] = set()
+    for _, _, txt in reversed(candidates):
+        body = txt.split(": ", 1)[1] if ": " in txt else txt
+        if body in seen_body:
+            continue
+        seen_body.add(body)
+        deduped.append(txt[:max_len])
+        if len(deduped) >= limit:
+            break
+    deduped.reverse()
+    return deduped
 
 
 def render(baseline_total: int | None = None) -> str:
-    w = _width()
+    w, h = _dims()
+    compact = h < 25
     inner = w - 3
+    sub_limit = 4 if compact else 6
+    act_limit = 2 if compact else 5
     li_count = _count_nonempty(APPLIED_FILE)
     mp_count = _count_nonempty(MP_APPLIED_FILE)
     mp_parts = _mp_breakdown()
@@ -184,27 +199,38 @@ def render(baseline_total: int | None = None) -> str:
     today = _today_count()
     mp_summary = ", ".join(f"{k}:{v}" for k, v in sorted(mp_parts.items())) or "none yet"
 
-    badge = f"RUNNING | {pid_label}" if running and pid_label else ("RUNNING" if running else "STOPPED")
+    badge = f"RUN|{pid_label}" if (compact and running and pid_label) else (
+        f"RUNNING | {pid_label}" if running and pid_label else ("RUNNING" if running else "STOPPED")
+    )
     delta_txt = ""
     if baseline_total is not None:
         diff = total - baseline_total
-        delta_txt = f"  (+{diff} this view)" if diff > 0 else "  (+0 this view)"
+        delta_txt = f" (+{diff} new)" if diff > 0 else " (+0 new)"
 
     lines = [
         "=" * w,
-        f" JOB AUTOMATION LIVE  [{badge}]",
-        f" Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        "=" * w,
-        f" TOTAL APPLIED : {total}{delta_txt}",
-        f"   LinkedIn    : {li_count} (today: {today})",
-        f"   Multi-Plat  : {mp_count} ({mp_summary})",
-        "-" * w,
-        f" LinkedIn : {note}"[:w],
-        f" Last Upd : {updated}"[:w],
-        "-" * w,
-        " RECENT CONFIRMED SUBMISSIONS:",
+        f" JOB AUTOMATION LIVE [{badge}]  {time.strftime('%H:%M:%S')}"[:w] if compact else f" JOB AUTOMATION LIVE  [{badge}]",
     ]
-    subs = _recent_submissions(limit=6, max_len=inner)
+    if not compact:
+        lines.append(f" Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines += [
+        "=" * w,
+        f" TOTAL APPLIED : {total}{delta_txt}"[:w],
+        f"  LI:{li_count} (today:{today}) | MP:{mp_count} ({mp_summary})"[:w] if compact else f"   LinkedIn    : {li_count} (today: {today})",
+    ]
+    if not compact:
+        lines.append(f"   Multi-Plat  : {mp_count} ({mp_summary})")
+    lines += [
+        "-" * w,
+        f" LI: {note}"[:w] if compact else f" LinkedIn : {note}"[:w],
+    ]
+    if not compact:
+        lines.append(f" Last Upd : {updated}"[:w])
+    lines += [
+        "-" * w,
+        " RECENT APPLIED:" if compact else " RECENT CONFIRMED SUBMISSIONS:",
+    ]
+    subs = _recent_submissions(limit=sub_limit, max_len=inner)
     if subs:
         for s in subs:
             lines.append(f" + {s}")
@@ -212,11 +238,14 @@ def render(baseline_total: int | None = None) -> str:
         lines.append(" (none yet)")
     lines.append("-" * w)
     lines.append(" LIVE ACTIVITY:")
-    for act in _latest_activity(limit=5, max_len=inner):
+    for act in _latest_activity(limit=act_limit, max_len=inner):
         lines.append(f" > {act}")
     lines.append("=" * w)
-    lines.append(" CTRL+C=exit view (engine stays running)")
-    lines.append(" start | stop | status | logs | jwatch")
+    if compact:
+        lines.append(" ^C=bg | start stop status logs jwatch"[:w])
+    else:
+        lines.append(" CTRL+C=exit view (engine stays running)")
+        lines.append(" start | stop | status | logs | jwatch")
     return "\n".join(lines)
 
 

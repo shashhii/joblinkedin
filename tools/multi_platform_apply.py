@@ -1047,6 +1047,9 @@ def main() -> int:
             total += apply_instahyre(max_jobs=max_jobs, headless=headless)
         if target in ("hirist", "all"):
             total += apply_hirist(max_jobs=max_jobs, headless=headless)
+        if total > 0 and r2_sync.configured():
+            if r2_sync.upload_state_file(".multi_platform_applied.txt"):
+                log("synced .multi_platform_applied.txt to R2")
         log(f"Multi-platform run finished: +{total} submitted")
         return 0
 
