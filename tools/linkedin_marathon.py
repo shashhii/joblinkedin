@@ -154,9 +154,9 @@ TARGET_DEFAULT = int(os.environ.get("TARGET", "1000"))
 REFRESH_SECONDS = 1800          # delete + re-extract the job list every 30 mins
 EXHAUSTED_COOLDOWN = 120        # pool empty -> wait 2 min before refreshing
 BATCH_SIZE = 10                 # 10 jobs per batch for faster throughput
-INTER_BATCH_PAUSE = 15          # 15s pause (+jitter) between batches
-# Safe default daily cap for sustainable 24/7 running (override via DAILY_CAP env).
-DAILY_CAP = int(os.environ.get("DAILY_CAP", "60"))
+INTER_BATCH_PAUSE = 45          # 45s base pause (+30-90s jitter) to avoid hourly throttle
+# Higher safer daily cap for residential phone IP (override via DAILY_CAP env).
+DAILY_CAP = int(os.environ.get("DAILY_CAP", "90"))
 DAILY_COUNT_FILE = HERE / ".daily_count.txt"
 # When LinkedIn bounces us to the authwall, wait this long for a fresh
 # session to be restored from R2 before retrying.
@@ -844,8 +844,9 @@ def main() -> int:
                 time.sleep(900)
                 continue
 
-            # Polite pause with jitter before the next batch (lets Cutshort/Hirist run if waiting).
-            pause = INTER_BATCH_PAUSE + random.uniform(15, 35)
+            # Polite pause with jitter before the next batch (lets Cutshort/Hirist run if waiting
+            # and keeps LinkedIn pace smooth enough to finish all 90/day without throttling).
+            pause = INTER_BATCH_PAUSE + random.uniform(30, 90)
             time.sleep(pause)
     except KeyboardInterrupt:
         log(f"marathon stopped by user at {count_applied()}/{target}")

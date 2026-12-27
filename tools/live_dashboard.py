@@ -197,6 +197,7 @@ def render(baseline_total: int | None = None) -> str:
     running, pid_label = _engine_running()
     note, updated = _status_note()
     today = _today_count()
+    daily_cap = os.environ.get("DAILY_CAP", "90").strip() or "90"
     mp_summary = ", ".join(f"{k}:{v}" for k, v in sorted(mp_parts.items())) or "none yet"
 
     badge = f"RUN|{pid_label}" if (compact and running and pid_label) else (
@@ -217,7 +218,7 @@ def render(baseline_total: int | None = None) -> str:
     lines += [
         "=" * w,
         f" TOTAL APPLIED : {total}{delta_txt}"[:w],
-        f" LI:{li_count}(d:{today}) | MP:{mp_count} ({mp_compact})"[:w] if compact else f"   LinkedIn    : {li_count} (today: {today})",
+        f" LI:{li_count}(d:{today}/{daily_cap}) | MP:{mp_count} ({mp_compact})"[:w] if compact else f"   LinkedIn    : {li_count} (today: {today}/{daily_cap})",
     ]
     if not compact:
         lines.append(f"   Multi-Plat  : {mp_count} ({mp_summary})")

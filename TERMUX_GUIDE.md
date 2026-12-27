@@ -104,7 +104,7 @@ If you want your phone to use almost **zero RAM/battery**:
 ---
 
 ## Safety Limits Built In
-- **Daily cap:** `DAILY_CAP` defaults to **60/day** (override via env var, e.g. `DAILY_CAP=40 ./run_termux.sh --bg`) to reduce LinkedIn account restriction risk.
+- **Daily cap:** `DAILY_CAP` defaults to **90/day** with gentler pacing to reduce LinkedIn throttling (override via env var, e.g. `DAILY_CAP=100 ./run_termux.sh --bg`).
 - **Role filtering:** Automatically skips senior/lead/staff/manager/architect/`SDE-2`/`SDE-3`/`3+ years` and non-dev roles using both keyword filters and `tools/llm_filter.py`.
 - **Modal-scoped applying:** Only interacts with inputs/dropdowns inside the Easy Apply dialog (never touches LinkedIn's footer language selector).
 - **Accurate tracking:** Only counts jobs as applied when LinkedIn confirms submission.

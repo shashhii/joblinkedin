@@ -1340,7 +1340,7 @@ def main() -> int:
                     if st.startswith("DONE"):
                         consecutive_failures = 0
                         consecutive_modal_fails = 0
-                        time.sleep(random.uniform(5, 10))
+                        time.sleep(random.uniform(8, 15))
                     else:
                         consecutive_failures += 1
                         if st == "FAILED:modal-did-not-render":
