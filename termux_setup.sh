@@ -64,8 +64,55 @@ install_inside_debian() {
     "$VENV/bin/python" tools/termux_engine.py --doctor || true
 }
 
+install_shortcuts() {
+    if ! is_termux_host; then
+        echo "[*] Shortcuts installer is for Termux host only."
+        return 0
+    fi
+    local bin_dir="${PREFIX:-/data/data/com.termux/files/usr}/bin"
+    mkdir -p "$bin_dir"
+    chmod +x "$DIR/run_termux.sh"
+
+    local marker="# joblinkedin-shortcut"
+    write_cmd() {
+        local name="$1"
+        local flag="$2"
+        local target="$bin_dir/$name"
+        # Do not overwrite unrelated system binaries
+        if [ -e "$target" ] && ! grep -q "$marker" "$target" 2>/dev/null; then
+            echo "[!] Skipping '$name' (existing system command at $target)"
+            return 0
+        fi
+        cat > "$target" <<EOF
+#!/data/data/com.termux/files/usr/bin/sh
+$marker
+exec "$DIR/run_termux.sh" $flag "\$@"
+EOF
+        chmod +x "$target"
+        echo "[+] Installed command: $name -> run_termux.sh $flag"
+    }
+
+    # Unambiguous j* commands (always safe)
+    write_cmd jstart  --start
+    write_cmd jstop   --stop
+    write_cmd jstatus --status
+    write_cmd jwatch  --watch
+    write_cmd jlogs   --logs
+
+    # Ultra-short aliases (only installed when free / ours)
+    write_cmd start   --start
+    write_cmd stop    --stop
+    write_cmd status  --status
+    write_cmd logs    --logs
+}
+
 if [ "${1:-}" = "--inside-debian" ]; then
     install_inside_debian
+    exit 0
+fi
+
+if [ "${1:-}" = "--shortcuts" ]; then
+    install_shortcuts
     exit 0
 fi
 
@@ -109,6 +156,8 @@ EOF
         termux-wake-lock
         echo "[*] Termux wake-lock enabled (CPU stays active when screen is off)."
     fi
+
+    install_shortcuts
 else
     # Standard Linux / WSL / already inside Debian
     chmod +x "$DIR/run_termux.sh" "$DIR/termux_setup.sh"
@@ -131,8 +180,8 @@ echo "   1. Configure R2/AI/cookies (once):"
 echo "        ./run_termux.sh --setup-keys"
 echo "   2. Verify everything is green:"
 echo "        ./run_termux.sh --doctor"
-echo "   3. Start 24/7 in background:"
-echo "        ./run_termux.sh --bg"
-echo "   4. Check progress anytime:"
-echo "        ./run_termux.sh --status"
+echo "   3. Start 24/7 with realtime dashboard:"
+echo "        start   (or jstart)"
+echo "   4. Easy 1-word commands anytime:"
+echo "        start | stop | status | logs | jwatch"
 echo "=================================================="

@@ -4,9 +4,11 @@
 #
 # Usage:
 #   ./run_termux.sh                 # Run in foreground
+#   ./run_termux.sh --start         # Start 24/7 in bg + open realtime dashboard
 #   ./run_termux.sh --bg            # Run 24/7 in background (nohup + PID file)
+#   ./run_termux.sh --watch         # Open realtime applications dashboard
 #   ./run_termux.sh --stop          # Stop background engine
-#   ./run_termux.sh --status        # Show live progress & recent logs
+#   ./run_termux.sh --status        # Show live progress snapshot
 #   ./run_termux.sh --logs          # Tail live logs
 #   ./run_termux.sh --doctor        # Verify Python, Chromium, R2, AI, cookies
 #   ./run_termux.sh --setup-keys    # Interactive R2/AI/cookie setup wizard
@@ -28,26 +30,75 @@ is_termux_host() {
     [ -d "/data/data/com.termux/files/usr" ] && [ -z "${TERMUX_PROOT:-}" ]
 }
 
+host_python() {
+    if command -v python3 >/dev/null 2>&1; then
+        command -v python3
+    elif command -v python >/dev/null 2>&1; then
+        command -v python
+    else
+        echo ""
+    fi
+}
+
 # Acquire wake-lock on Android Termux host
 if command -v termux-wake-lock >/dev/null 2>&1; then
-    termux-wake-lock
+    case "${1:-}" in
+        --stop|--watch|--status|--logs) ;;
+        *) termux-wake-lock ;;
+    esac
 fi
 
-# Handle host-level background / stop / logs commands cleanly
+# Handle host-level start / bg / watch / status / stop / logs commands cleanly
 case "${1:-}" in
+    --start)
+        shift || true
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "[*] Engine already running (PID $(cat "$PID_FILE")). Opening live view..."
+        else
+            echo "[*] Starting 24/7 engine in background..."
+            nohup "$DIR/run_termux.sh" "$@" >> "$ENGINE_LOG" 2>&1 &
+            echo $! > "$PID_FILE"
+            echo "[*] Started! PID=$(cat "$PID_FILE")"
+        fi
+        sleep 1
+        HP="$(host_python)"
+        if [ -n "$HP" ]; then
+            exec "$HP" "$DIR/tools/live_dashboard.py"
+        fi
+        exec "$DIR/run_termux.sh" --watch
+        ;;
     --bg)
         shift || true
         if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
             echo "[*] Engine already running (PID $(cat "$PID_FILE"))."
+            echo "[*] Live view: jwatch   |   Status: status   |   Stop: stop"
             exit 0
         fi
         echo "[*] Starting 24/7 engine in background..."
         nohup "$DIR/run_termux.sh" "$@" >> "$ENGINE_LOG" 2>&1 &
         echo $! > "$PID_FILE"
         echo "[*] Started! PID=$(cat "$PID_FILE")"
-        echo "[*] Check progress: ./run_termux.sh --status"
-        echo "[*] Live logs:      ./run_termux.sh --logs"
+        echo "[*] Live dashboard: jwatch  (or: ./run_termux.sh --watch)"
+        echo "[*] Snapshot:       status  (or: ./run_termux.sh --status)"
+        echo "[*] Live logs:      logs    (or: ./run_termux.sh --logs)"
+        echo "[*] Stop engine:    stop    (or: ./run_termux.sh --stop)"
         exit 0
+        ;;
+    --watch)
+        shift || true
+        HP="$(host_python)"
+        if is_termux_host && [ -n "$HP" ]; then
+            exec "$HP" "$DIR/tools/live_dashboard.py" "$@"
+        fi
+        if ! is_termux_host && [ -n "$HP" ]; then
+            exec "$HP" "$DIR/tools/live_dashboard.py" "$@"
+        fi
+        ;;
+    --status)
+        HP="$(host_python)"
+        if is_termux_host && [ -n "$HP" ]; then
+            exec "$HP" "$DIR/tools/live_dashboard.py" --once
+        fi
         ;;
     --stop)
         if [ -f "$PID_FILE" ]; then
@@ -62,6 +113,9 @@ case "${1:-}" in
         fi
         pkill -f "tools/termux_engine.py" 2>/dev/null || true
         pkill -f "tools/linkedin_marathon.py" 2>/dev/null || true
+        pkill -f "tools/multi_platform_apply.py" 2>/dev/null || true
+        pkill -f "tools/multi_platform.py" 2>/dev/null || true
+        pkill -f "tools/live_dashboard.py" 2>/dev/null || true
         rm -f "$DIR/tools/.marathon.lock"
         if command -v termux-wake-unlock >/dev/null 2>&1; then
             termux-wake-unlock
@@ -70,8 +124,8 @@ case "${1:-}" in
         exit 0
         ;;
     --logs)
-        touch "$ENGINE_LOG" "$DIR/tools/.marathon_log.txt"
-        tail -n 30 -f "$ENGINE_LOG" "$DIR/tools/.marathon_log.txt"
+        touch "$ENGINE_LOG" "$DIR/tools/.marathon_log.txt" "$DIR/tools/.multi_platform_log.txt"
+        tail -n 30 -f "$ENGINE_LOG" "$DIR/tools/.marathon_log.txt" "$DIR/tools/.multi_platform_log.txt"
         exit 0
         ;;
 esac
@@ -113,6 +167,10 @@ case "${1:-}" in
     --setup-keys)
         shift || true
         exec "$PYTHON" "$DIR/tools/setup_keys.py" --interactive "$@"
+        ;;
+    --watch)
+        shift || true
+        exec "$PYTHON" "$DIR/tools/live_dashboard.py" "$@"
         ;;
     --doctor|--status)
         exec "$PYTHON" "$DIR/tools/termux_engine.py" "$@"

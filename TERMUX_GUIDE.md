@@ -43,15 +43,28 @@ You can configure:
 ```
 Confirm packages, Chromium, resume generator, R2/AI, and LinkedIn cookies (`li_at`) all show `[OK]`.
 
-### Step 5: Start 24/7 in the Background
+### Step 5: Start 24/7 With Live Applications Dashboard
 ```bash
-./run_termux.sh --bg
+start
+```
+*(Or `jstart` / `./run_termux.sh --start`.)*
+
+Starting the automation launches it 24/7 in the background **and** opens a realtime dashboard refreshing every 3 seconds (total applied, LinkedIn + multi-platform breakdown, session delta, recent confirmed submissions, and live activity).
+
+Press **Ctrl+C** to close the live view — the automation **keeps running 24/7 in the background**.
+
+Easy 1-word terminal commands (installed automatically by `./termux_setup.sh` or `./termux_setup.sh --shortcuts`):
+```bash
+start       # Start 24/7 in bg + open realtime dashboard (alias: jstart)
+stop        # Stop background automation cleanly (alias: jstop)
+status      # Instant snapshot of counts & recent applies (alias: jstatus)
+jwatch      # Re-open the realtime dashboard anytime
+logs        # Tail raw live logs (alias: jlogs)
 ```
 
-Useful everyday commands:
+Full launcher commands:
 ```bash
-./run_termux.sh --status      # Live applied count, today's count, recent log
-./run_termux.sh --logs        # Watch live logs (Ctrl+C to stop viewing)
+./run_termux.sh --bg                # Start in bg without opening dashboard
 ./run_termux.sh --platforms         # Scan Internshala/Cutshort/Instahyre + tailored fresher PDFs
 ./run_termux.sh --apply-others      # Run auto-apply on logged-in platforms (after --login)
 ./run_termux.sh --login internshala # One-time login (internshala | naukri | cutshort | instahyre | hirist)
