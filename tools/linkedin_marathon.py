@@ -798,6 +798,16 @@ def main() -> int:
                 time.sleep(SESSION_EXPIRED_COOLDOWN)
                 continue
 
+            # LinkedIn's own server-side daily Easy Apply cap hit: rest 2h
+            # (handles both midnight resets and rolling 24h windows) while
+            # Cutshort & Hirist keep running normally.
+            if any(st == "RATE_LIMITED:daily-easy-apply-limit" for st in statuses.values()):
+                total = count_applied()
+                write_status(total, target, "DAILY LIMIT REACHED (LinkedIn) - auto-retries in 2h")
+                log("LinkedIn daily Easy Apply limit popup detected -> resting 2h before retrying")
+                time.sleep(2 * 3600)
+                continue
+
             # Soft-throttle detected (4 consecutive modal-did-not-render): cool down
             # 15 min so LinkedIn resets while Cutshort/Hirist get a clean turn!
             rate_limited = any(st == "RATE_LIMITED:modal-throttle" for st in statuses.values())

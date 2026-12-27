@@ -248,7 +248,10 @@ def _release_browser_lock() -> None:
 
 def _linkedin_paused() -> bool:
     try:
-        return STATUS_FILE.exists() and "SESSION EXPIRED" in STATUS_FILE.read_text(encoding="utf-8", errors="replace")
+        if not STATUS_FILE.exists():
+            return False
+        txt = STATUS_FILE.read_text(encoding="utf-8", errors="replace")
+        return "SESSION EXPIRED" in txt or "DAILY LIMIT REACHED" in txt
     except OSError:
         return False
 

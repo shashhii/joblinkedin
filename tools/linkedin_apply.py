@@ -1101,11 +1101,27 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
         return LAST_STATUS
     log("clicked Easy Apply")
 
+    def _is_daily_easy_apply_limit(text: str) -> bool:
+        low = (text or "").lower()
+        return any(
+            k in low
+            for k in (
+                "reached today's easy apply limit",
+                "reached today’s easy apply limit",
+                "we limit easy apply submissions",
+                "continue applying tomorrow",
+            )
+        )
+
     # Wait for the modal content to actually render (poll up to ~15s).
     modal_ready = False
     for _ in range(30):
         time.sleep(0.5)
-        t = dialog_text(page, limit=500)
+        t = dialog_text(page, limit=600)
+        if _is_daily_easy_apply_limit(t):
+            snap(page, "02-daily-limit")
+            status("RATE_LIMITED:daily-easy-apply-limit")
+            return LAST_STATUS
         if "pages" in t or "Contact info" in t or "Resume" in t:
             modal_ready = True
             break
@@ -1116,7 +1132,11 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
             log("re-clicked Easy Apply")
             for _ in range(20):
                 time.sleep(0.5)
-                t = dialog_text(page, limit=500)
+                t = dialog_text(page, limit=600)
+                if _is_daily_easy_apply_limit(t):
+                    snap(page, "02-daily-limit")
+                    status("RATE_LIMITED:daily-easy-apply-limit")
+                    return LAST_STATUS
                 if "pages" in t or "Contact info" in t or "Resume" in t:
                     modal_ready = True
                     break
@@ -1124,6 +1144,13 @@ def apply_to_job(page, job_url: str, resume_path: Path, do_submit: bool) -> str:
             pass
     if not modal_ready:
         snap(page, "02-modal-not-rendered")
+        try:
+            body_head = (page.inner_text("body") or "")[:3000]
+        except Exception:
+            body_head = ""
+        if _is_daily_easy_apply_limit(body_head):
+            status("RATE_LIMITED:daily-easy-apply-limit")
+            return LAST_STATUS
         status("FAILED:modal-did-not-render")
         return LAST_STATUS
     time.sleep(0.3)
@@ -1337,6 +1364,9 @@ def main() -> int:
                     # (Easy Apply modal stops rendering, then page loads are
                     # blocked). A 15-35s pause between jobs keeps us under the
                     # threshold; consecutive failures trigger a longer backoff.
+                    if st == "RATE_LIMITED:daily-easy-apply-limit":
+                        log("LinkedIn daily Easy Apply limit reached -> stopping batch immediately")
+                        break
                     if st.startswith("DONE"):
                         consecutive_failures = 0
                         consecutive_modal_fails = 0
