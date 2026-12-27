@@ -1272,6 +1272,21 @@ def main() -> int:
                             "\n".join(results), encoding="utf-8")
                     except OSError:
                         pass
+                    # Immediately record confirmed submissions in .applied_jobs.txt
+                    # so live dashboard ticks up job-by-job and crashes never lose count.
+                    if st.startswith("DONE:submitted"):
+                        try:
+                            import re as _re
+                            _m = _re.search(r"/jobs/view/(\d+)", url)
+                            if _m:
+                                _jid = _m.group(1)
+                                _af = HERE / ".applied_jobs.txt"
+                                _cur = set(_af.read_text(encoding="utf-8").split()) if _af.exists() else set()
+                                if _jid not in _cur:
+                                    with _af.open("a", encoding="utf-8") as _f:
+                                        _f.write(_jid + "\n")
+                        except OSError:
+                            pass
                     print(f"[batch] {url} -> {st}", flush=True)
                     # Session expired (authwall): stop the batch immediately.
                     # Re-applying with a dead session only triggers more

@@ -98,6 +98,39 @@ APPLY_SCRIPT = HERE / "linkedin_apply.py"
 BATCH_URLS_FILE = HERE / ".batch_urls.txt"
 BATCH_RESULTS_FILE = HERE / ".batch_results.txt"
 LOCK_FILE = HERE / ".marathon.lock"
+BROWSER_LOCK = HERE / ".browser.lock"
+
+
+def _wait_and_acquire_browser_lock(max_wait_s: int = 420) -> bool:
+    """Serialize Chromium across LinkedIn + multi-platform so Termux never OOMs."""
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        busy = False
+        if BROWSER_LOCK.exists():
+            try:
+                pid = int(BROWSER_LOCK.read_text(encoding="utf-8").strip())
+                if pid > 0 and pid != os.getpid():
+                    os.kill(pid, 0)
+                    busy = True
+            except (ValueError, OSError):
+                busy = False
+        if not busy:
+            try:
+                BROWSER_LOCK.write_text(str(os.getpid()), encoding="utf-8")
+                return True
+            except OSError:
+                return False
+        time.sleep(5)
+    return False
+
+
+def _release_browser_lock() -> None:
+    try:
+        if BROWSER_LOCK.exists():
+            if BROWSER_LOCK.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                BROWSER_LOCK.unlink(missing_ok=True)
+    except OSError:
+        pass
 # Default resume. Prefer official Shashhii.pdf bundled in tools/resume/.
 _SHASHHII_RESUME = HERE / "resume" / "Shashhii.pdf"
 _BUNDLED_RESUME = HERE / "resume" / "cv-pragma-edge-trainee.pdf"
@@ -675,7 +708,11 @@ def main() -> int:
             # Perform initial search if results file does not exist, or hourly refresh if outdated.
             if not RESULTS_FILE.exists() or results_age_seconds() >= REFRESH_SECONDS:
                 write_status(applied_count, target, "LIVE - searching fresh LinkedIn jobs...")
-                do_refresh(headed, "initial search" if not RESULTS_FILE.exists() else "hourly")
+                _wait_and_acquire_browser_lock()
+                try:
+                    do_refresh(headed, "initial search" if not RESULTS_FILE.exists() else "hourly")
+                finally:
+                    _release_browser_lock()
 
             applied = load_ids(APPLIED_FILE)
             tried = load_ids(TRIED_FILE)
@@ -726,7 +763,11 @@ def main() -> int:
             for c in batch:
                 log(f"  queued: {c['title']} @ {c['company']} ({c['location']})")
             write_status(len(applied), target, f"applying to batch of {len(batch)}")
-            statuses = run_batch([c["url"] for c in batch], DEFAULT_RESUME, headed)
+            _wait_and_acquire_browser_lock()
+            try:
+                statuses = run_batch([c["url"] for c in batch], DEFAULT_RESUME, headed)
+            finally:
+                _release_browser_lock()
 
             # Session expired: LinkedIn bounced us to the authwall. Stop
             # applying, try to pull a fresh session from R2, then wait.

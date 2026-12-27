@@ -187,6 +187,64 @@ def _start_git_updater_thread(poll_interval: int = 300) -> None:
     t.start()
 
 
+BROWSER_LOCK = HERE / ".browser.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _browser_lock_busy() -> bool:
+    """Return True if another Chromium job (LinkedIn or multi-platform) holds the lock."""
+    if BROWSER_LOCK.exists():
+        try:
+            pid = int(BROWSER_LOCK.read_text(encoding="utf-8").strip())
+            if _pid_alive(pid):
+                return True
+            BROWSER_LOCK.unlink(missing_ok=True)
+        except Exception:
+            pass
+    if os.name != "nt":
+        try:
+            r = subprocess.run(
+                ["pgrep", "-f", "tools/linkedin_apply.py|tools/linkedin_search.py"],
+                capture_output=True, timeout=5,
+            )
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _acquire_browser_lock(max_wait_s: int = 900) -> bool:
+    """Wait until no other Chromium instance is active, then claim the lock."""
+    deadline = time.time() + max_wait_s
+    while not _shutdown_event.is_set() and time.time() < deadline:
+        if not _browser_lock_busy():
+            try:
+                BROWSER_LOCK.write_text(str(os.getpid()), encoding="utf-8")
+                return True
+            except OSError:
+                return False
+        _shutdown_event.wait(10)
+    return False
+
+
+def _release_browser_lock() -> None:
+    try:
+        if BROWSER_LOCK.exists():
+            BROWSER_LOCK.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _linkedin_paused() -> bool:
     try:
         return STATUS_FILE.exists() and "SESSION EXPIRED" in STATUS_FILE.read_text(encoding="utf-8", errors="replace")
@@ -194,14 +252,18 @@ def _linkedin_paused() -> bool:
         return False
 
 
-def _start_multi_platform_refresh_thread(interval_s: int = 2 * 3600) -> None:
-    """Periodically refresh queue + tailored PDFs AND apply on Cutshort/Hirist."""
+def _start_multi_platform_refresh_thread(interval_s: int = 3600) -> None:
+    """Periodically refresh queue + tailored PDFs AND apply on Cutshort/Hirist.
+
+    Serializes browser usage via .browser.lock so a 5.5 GB Android phone NEVER
+    runs LinkedIn Chromium and Cutshort/Hirist Chromium at the same time (OOM).
+    """
     if os.environ.get("DISABLE_MULTI_REFRESH", "").strip() == "1":
         return
 
     def _worker() -> None:
-        # Wait 60s so LinkedIn marathon gets first crack at network/CPU
-        if _shutdown_event.wait(60):
+        # Let LinkedIn finish its initial search/batch before running multi-platform
+        if _shutdown_event.wait(180):
             return
         scan_script = HERE / "multi_platform.py"
         apply_script = HERE / "multi_platform_apply.py"
@@ -219,22 +281,28 @@ def _start_multi_platform_refresh_thread(interval_s: int = 2 * 3600) -> None:
                     for plat in ("cutshort", "hirist"):
                         if _shutdown_event.is_set():
                             break
-                        log(f"Running multi-platform auto-apply ({plat}, --max 5)...")
-                        proc = subprocess.run(
-                            [sys.executable, str(apply_script), "--apply", plat, "--max", "5"],
-                            cwd=str(PROJECT_ROOT),
-                            timeout=360,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                        )
-                        for ln in (proc.stdout or "").splitlines():
-                            if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower() or "synced" in ln.lower():
-                                log(ln)
+                        if not _acquire_browser_lock(max_wait_s=900):
+                            log(f"Skipping {plat}: browser busy with LinkedIn")
+                            continue
+                        try:
+                            log(f"Running multi-platform auto-apply ({plat}, --max 5)...")
+                            proc = subprocess.run(
+                                [sys.executable, str(apply_script), "--apply", plat, "--max", "5"],
+                                cwd=str(PROJECT_ROOT),
+                                timeout=360,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                            )
+                            for ln in (proc.stdout or "").splitlines():
+                                if "DONE:" in ln or "finished:" in ln or "expired" in ln.lower() or "synced" in ln.lower():
+                                    log(ln)
+                        finally:
+                            _release_browser_lock()
             except Exception as exc:
                 log(f"multi-platform cycle error: {exc.__class__.__name__}")
-            # Run more frequently (30m) while LinkedIn waits on a fresh li_at
+            # Run every 30m while LinkedIn waits on a fresh li_at, else every 1h
             wait_s = 1800 if _linkedin_paused() else interval_s
             log(f"Next multi-platform cycle in {wait_s // 60} min")
             _shutdown_event.wait(wait_s)
@@ -463,12 +531,13 @@ def run_supervisor(target: int = 1000, extra_args: list[str] | None = None) -> N
             try:
                 # 1. Cleanup stale locks, orphaned marathons & orphaned browsers
                 cleanup_orphan_marathons()
-                lock_file = HERE / ".marathon.lock"
-                if lock_file.exists():
-                    try:
-                        lock_file.unlink()
-                    except OSError:
-                        pass
+                for stale_name in (".marathon.lock", ".browser.lock"):
+                    lf = HERE / stale_name
+                    if lf.exists():
+                        try:
+                            lf.unlink()
+                        except OSError:
+                            pass
                 cleanup_lingering_browsers()
 
                 # 2. Update Health Status

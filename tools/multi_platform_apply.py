@@ -717,6 +717,7 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                     # job page ("Apply to this job") -> all-jobs?jobid=... ("Apply now")
                     # -> "Please verify your data" ("Save and continue") -> final confirm/applied.
                     done = False
+                    clicked_send = False
                     for step in range(8):
                         time.sleep(3.0)
                         if is_gated(page):
@@ -726,14 +727,21 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                             log("Cutshort redirected to login — session expired")
                             return submitted
                         body_low = (page.inner_text("body") or "").lower()
-                        if any(m in body_low for m in (
-                            "you have applied", "already applied", "application sent",
-                            "applied successfully", "application submitted", "applied on",
-                            "your application has been", "message sent", "view conversation",
-                        )):
+                        strict_markers = (
+                            "you have applied",
+                            "already applied",
+                            "application sent",
+                            "applied successfully",
+                            "application submitted",
+                            "your application has been",
+                        )
+                        matched = next((m for m in strict_markers if m in body_low), "")
+                        if not matched and clicked_send and "view conversation" in body_low:
+                            matched = "view conversation (after send)"
+                        if matched:
                             mark_applied(job["id"])
                             submitted += 1
-                            log(f"Cutshort DONE:submitted -> {job['title']} @ {job.get('company')}")
+                            log(f"Cutshort DONE:submitted [{matched}] -> {job['title']} @ {job.get('company')}")
                             done = True
                             break
                         # Handle Cutshort's "Please verify your data before applying" required fields
@@ -779,6 +787,8 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
                             nxt = _first_visible(page, "button:has-text('Apply now')", timeout_ms=1500)
                         if nxt:
                             nxt_txt = (nxt.inner_text() or "").strip()
+                            if any(k in nxt_txt.lower() for k in ("send", "submit", "confirm", "save and continue")):
+                                clicked_send = True
                             log(f"Cutshort step {step}: clicking {nxt_txt!r} ({job['title']})")
                             _safe_click(nxt)
                             continue
@@ -798,7 +808,33 @@ def apply_cutshort(max_jobs: int = 5, headless: bool = True) -> int:
     return submitted
 
 
-def _fill_hirist_screening(page) -> bool:
+def _hirist_confirms_applied(page) -> str:
+    """Return non-empty reason ONLY when Hirist explicitly confirms *this* application."""
+    try:
+        body_low = (page.inner_text("body") or "").lower()
+        for phrase in (
+            "applied successfully",
+            "application submitted",
+            "you have applied",
+            "already applied",
+            "successfully applied",
+            "thank you for applying",
+        ):
+            if phrase in body_low:
+                return f"banner={phrase}"
+        # Check if an exact 'Applied' button replaced the 'Apply' button
+        has_exact_applied = page.evaluate(
+            """() => Array.from(document.querySelectorAll('button, a'))
+                .some(el => el.offsetParent !== null && /^\\s*applied\\s*$/i.test(el.innerText || ''))"""
+        )
+        if has_exact_applied:
+            return "button=Applied"
+    except Exception:
+        pass
+    return ""
+
+
+def _fill_hirist_screening(page) -> str:
     """Fill Hirist's screening questionnaire using linkedin_apply rules + AI fallback."""
     # Wait for the screening form SPA to finish hydrating
     for _ in range(15):
@@ -882,11 +918,10 @@ def _fill_hirist_screening(page) -> bool:
     # Submit the screening form
     sub = _first_visible(page, "button:has-text('Submit Application'), button[type='submit']:has-text('Submit')", timeout_ms=4000)
     if not sub:
-        return False
+        return ""
     _safe_click(sub)
-    time.sleep(4.0)
-    body_low = (page.inner_text("body") or "").lower()
-    return any(k in body_low for k in ("applied successfully", "application submitted", "already applied", "thank you", "you have applied")) or "screening" not in page.url.lower()
+    time.sleep(5.0)
+    return _hirist_confirms_applied(page)
 
 
 def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
@@ -945,23 +980,28 @@ def apply_hirist(max_jobs: int = 5, headless: bool = True) -> int:
                     apply_btn = _first_visible(page, "button:has-text('Apply')", timeout_ms=4000)
                     if not apply_btn:
                         continue
+                    # Skip if button already says 'Applied'
+                    if (apply_btn.inner_text() or "").strip().lower() == "applied":
+                        continue
                     _safe_click(apply_btn)
                     time.sleep(5.0)
-                    body_low = (page.inner_text("body") or "").lower()
                     if "screening" in page.url.lower():
                         log(f"Hirist filling screening form: {title}")
-                        if _fill_hirist_screening(page):
+                        reason = _fill_hirist_screening(page)
+                        if reason:
                             mark_applied(f"hirist:{jurl.split('-')[-1]}")
                             submitted += 1
-                            log(f"Hirist DONE:submitted -> {title}")
+                            log(f"Hirist DONE:submitted [{reason}] -> {title}")
                         else:
-                            log(f"Hirist REVIEW (screening needs manual check): {title} -> {page.url}")
-                    elif "applied" in body_low:
-                        mark_applied(f"hirist:{jurl.split('-')[-1]}")
-                        submitted += 1
-                        log(f"Hirist DONE:submitted -> {title}")
+                            log(f"Hirist REVIEW (screening not confirmed): {title} -> {page.url}")
                     else:
-                        log(f"Hirist REVIEW: {title}")
+                        reason = _hirist_confirms_applied(page)
+                        if reason:
+                            mark_applied(f"hirist:{jurl.split('-')[-1]}")
+                            submitted += 1
+                            log(f"Hirist DONE:submitted [{reason}] -> {title}")
+                        else:
+                            log(f"Hirist REVIEW (no confirm banner/button): {title} -> {page.url}")
                     time.sleep(random.uniform(3, 6))
                 except Exception as exc:
                     log(f"Hirist error on {title}: {exc.__class__.__name__}")
