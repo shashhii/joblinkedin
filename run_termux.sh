@@ -185,6 +185,10 @@ case "${1:-}" in
         ;;
     --login)
         shift || true
+        if [ "${1:-}" = "linkedin" ]; then
+            shift || true
+            exec "$PYTHON" "$DIR/tools/linkedin_login.py" --headless --interactive-otp "$@"
+        fi
         exec "$PYTHON" "$DIR/tools/multi_platform_apply.py" --login "$@"
         ;;
     *)

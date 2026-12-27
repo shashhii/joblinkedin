@@ -30,10 +30,59 @@ from pathlib import Path
 from patchright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import r2_sync  # noqa: E402
+import run_local  # noqa: E402
+
 STATUS_FILE = HERE / ".linkedin_login_status.txt"
 OTP_FILE = HERE / ".linkedin_otp.txt"
 DEBUG_DIR = HERE / ".linkedin_debug"
 PROFILE_DIR = Path.home() / ".linkedin-mcp" / "profile"
+
+CLEAN_BROWSER_ARGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+
+
+def _find_chromium_executable() -> str | None:
+    env_bin = os.environ.get("CHROMIUM_PATH", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _clear_profile_locks() -> None:
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p = PROFILE_DIR / name
+        if p.exists() or p.is_symlink():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def _export_and_sync(context) -> bool:
+    n = r2_sync.export_cookies_from_context(context)
+    if not n:
+        status("FAILED:no-li_at-after-login")
+        return False
+    print(f"[login] exported {n} cookies -> {r2_sync.COOKIES_FILE}", flush=True)
+    run_local.load_env_file(".r2.env")
+    if r2_sync.configured():
+        ok = r2_sync.upload_session()
+        print(f"[login] R2 upload: {'OK' if ok else 'FAILED'}", flush=True)
+    return True
 
 LOGGED_IN_MARKERS = ("/feed", "/mynetwork", "/jobs", "/in/", "/me", "/notifications")
 
@@ -83,9 +132,9 @@ def is_logged_in(page) -> bool:
     return any(marker in url for marker in LOGGED_IN_MARKERS)
 
 
-def is_challenge(page) -> bool:
+def is_real_challenge(page) -> bool:
     url = page.url.lower()
-    return any(k in url for k in ("checkpoint", "challenge", "captcha", "uas/login"))
+    return any(k in url for k in ("checkpoint", "challenge", "captcha"))
 
 
 def find_otp_input(page):
@@ -142,6 +191,8 @@ def try_click_submit(page, timeout_ms: int = 5000) -> bool:
 
 
 def main() -> int:
+    headless = "--headless" in sys.argv
+    interactive_otp = "--interactive-otp" in sys.argv or sys.stdin.isatty()
     email, password = read_credentials()
     if not email or not password:
         status("FAILED:missing-credentials")
@@ -152,14 +203,24 @@ def main() -> int:
         except OSError:
             pass
     status("STARTING")
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    _clear_profile_locks()
+
+    launch_kwargs: dict = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": headless,
+        "args": CLEAN_BROWSER_ARGS if headless else ["--start-maximized"],
+    }
+    if headless:
+        launch_kwargs["viewport"] = {"width": 1280, "height": 800}
+    else:
+        launch_kwargs["no_viewport"] = True
+    exe = _find_chromium_executable()
+    if exe:
+        launch_kwargs["executable_path"] = exe
 
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=False,
-            no_viewport=True,
-            args=["--start-maximized"],
-        )
+        context = playwright.chromium.launch_persistent_context(**launch_kwargs)
         page = context.pages[0] if context.pages else context.new_page()
         exit_code = 1
         try:
@@ -172,6 +233,7 @@ def main() -> int:
             snap(page, "01-landing")
 
             if is_logged_in(page):
+                _export_and_sync(context)
                 status("DONE:already-logged-in")
                 return 0
 
@@ -183,9 +245,16 @@ def main() -> int:
                 filled_email = try_fill(page, "input[name='session_key']", email)
             snap(page, "02-email-filled")
             if filled_email:
-                try_click_submit(page)
-                time.sleep(3)
-                snap(page, "03-after-email-submit")
+                # Password may already be on the same page
+                has_pw_same = False
+                try:
+                    has_pw_same = page.locator("#password, input[name='session_password']").first.is_visible(timeout=500)
+                except Exception:
+                    pass
+                if not has_pw_same:
+                    try_click_submit(page)
+                    time.sleep(3)
+                    snap(page, "03-after-email-submit")
 
             # --- Step 2: password (may be same page or next page) ---
             status("FILLING_PASSWORD")
@@ -197,9 +266,10 @@ def main() -> int:
             if not filled_pw:
                 # Maybe a challenge/captcha appeared instead
                 snap(page, "04-no-password-field")
-                if is_challenge(page):
+                if is_real_challenge(page):
                     status("NEED_MANUAL_HELP:captcha-or-checkpoint-before-password")
-                    # Wait for user to solve in visible window
+                    if headless:
+                        return 4
                     deadline = time.time() + 300
                     while time.time() < deadline:
                         if is_logged_in(page) or find_otp_input(page):
@@ -212,23 +282,31 @@ def main() -> int:
 
             snap(page, "05-password-filled")
             try_click_submit(page)
-            time.sleep(4)
+            time.sleep(5)
             snap(page, "06-after-password-submit")
 
             # --- Step 3: post-password — OTP, challenge, or logged in ---
-            deadline = time.time() + 180
+            deadline = time.time() + (90 if headless else 180)
             while time.time() < deadline:
                 if is_logged_in(page):
-                    status("DONE")
-                    time.sleep(5)
-                    exit_code = 0
+                    time.sleep(3)
+                    if _export_and_sync(context):
+                        status("DONE")
+                        exit_code = 0
                     break
 
                 otp_locator = find_otp_input(page)
                 if otp_locator is not None:
                     status("NEED_OTP")
                     snap(page, "07-otp-screen")
-                    code = wait_for_otp()
+                    code = ""
+                    if interactive_otp:
+                        try:
+                            code = input("\n[login] Enter LinkedIn verification code (blank to cancel): ").strip()
+                        except EOFError:
+                            code = ""
+                    else:
+                        code = wait_for_otp(timeout_seconds=180 if headless else 600)
                     if not code:
                         status("FAILED:otp-timeout")
                         return 3
@@ -246,19 +324,43 @@ def main() -> int:
                     deadline = time.time() + 120
                     continue
 
-                if is_challenge(page):
-                    status("NEED_MANUAL_HELP:checkpoint-or-captcha-after-password")
-                    snap(page, "09-challenge")
-                    deadline = max(deadline, time.time() + 180)
-                    time.sleep(8)
+                if is_real_challenge(page) or "/uas/login" in page.url.lower() or "/login" in page.url.lower():
+                    body_low = ""
+                    try:
+                        body_low = (page.inner_text("body") or "")[:1500].lower()
+                    except Exception:
+                        pass
+                    # Detect wrong password cleanly
+                    if "wrong email or password" in body_low or "couldn't find a linkedin account" in body_low or "incorrect password" in body_low:
+                        status("FAILED:wrong-credentials")
+                        return 6
+                    if is_real_challenge(page):
+                        if headless and any(k in body_low for k in ("security verification", "captcha", "verify you're human", "let's do a quick security check", "app challenge", "check your linkedin app")):
+                            status(f"NEED_MANUAL_HELP:headless-challenge:{page.url}")
+                            snap(page, "09-challenge")
+                            return 4
+                        status("NEED_MANUAL_HELP:checkpoint-or-captcha-after-password")
+                        snap(page, "09-challenge")
+                        if headless:
+                            # Give OTP screen a short chance to render, otherwise stop cleanly
+                            time.sleep(5)
+                            if find_otp_input(page) is not None:
+                                continue
+                            return 4
+                        deadline = max(deadline, time.time() + 180)
+                        time.sleep(8)
+                        continue
+                    # Still on /login — give navigation a moment to complete
+                    time.sleep(2)
                     continue
 
                 time.sleep(2)
 
             if exit_code != 0:
                 if is_logged_in(page):
-                    status("DONE")
-                    exit_code = 0
+                    if _export_and_sync(context):
+                        status("DONE")
+                        exit_code = 0
                 else:
                     snap(page, "10-final")
                     status(f"FAILED:login-did-not-complete:{page.url}")
